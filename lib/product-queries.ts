@@ -28,6 +28,7 @@ import { expandSearchWords, type Vocabulary } from './spelling'
 import { normaliseSpokenSku, skuMatch, skuSearchDigits, type SkuMatch } from './sku'
 import { loadAccessories, type AccessoryList } from './product-accessories'
 import { pageBase, productPage, readPicks, type PageBase } from './product-links'
+import { colourGuideFor, swatchFamilies } from './swatch-colours'
 import type { ProductRef } from '@/modules/unified-inbox/lib/products'
 
 // Copied from the chat assistant (modules/ai-agent-for-live-chat/lib/shop/product-queries.ts)
@@ -192,6 +193,9 @@ const INDEX_TTL_MS = 10 * 60 * 1000
 const INDEX_BODY_CHARS = 4000
 let indexCache: { products: IndexedProduct[]; at: number } | null = null
 let familiesCache: { families: Map<string, string[]>; at: number } | null = null
+let familiesComplete = true
+/** How soon to look again while swatch colours are still being read. */
+const INCOMPLETE_RETRY_MS = 30 * 1000
 
 function familyKey(name: string, label: string): string {
   return `${name.trim().toLowerCase()}|${label.trim().toLowerCase()}`
@@ -211,6 +215,13 @@ function familyKey(name: string, label: string): string {
 async function loadFamilies(): Promise<Map<string, string[]>> {
   if (familiesCache && Date.now() - familiesCache.at < INDEX_TTL_MS) return familiesCache.families
   const families = new Map<string, string[]>()
+  // How each swatch actually looks comes first (lib/swatch-colours.ts): the
+  // filter files a shade by hand, and not always the way a customer sees it.
+  const swatched = await swatchFamilies()
+  for (const [key, words] of swatched.families) {
+    const label = key.slice(key.indexOf('|') + 1)
+    families.set(key, words.filter((word) => word !== label))
+  }
   if (await tableExists('flt_filter_rules') && await tableExists('flt_filters')) {
     const rows = await prisma.$queryRaw<Array<{ option_name: string; value_label: string; label: string }>>(Prisma.sql`
       SELECT r."option_name", r."value_label", f."label" FROM "flt_filter_rules" r JOIN "flt_filters" f ON f."id" = r."filter_id"
@@ -223,11 +234,15 @@ async function loadFamilies(): Promise<Map<string, string[]>> {
       // Words only: a size band ("Up to 120cm") would let "120" match an 80cm
       // desk, so a filter label with a figure in it is never a family.
       if (/\d/.test(row.label)) continue
-      if (!list.includes(row.label) && row.label.trim().toLowerCase() !== row.value_label.trim().toLowerCase()) list.push(row.label)
+      const lower = row.label.trim().toLowerCase()
+      if (!list.some((word) => word.toLowerCase() === lower) && lower !== row.value_label.trim().toLowerCase()) list.push(row.label)
       families.set(key, list)
     }
   }
-  familiesCache = { families, at: Date.now() }
+  // Until every swatch has been read, look again shortly rather than keeping a
+  // half-filled list for the full ten minutes.
+  familiesComplete = swatched.complete
+  familiesCache = { families, at: swatched.complete ? Date.now() : Date.now() - INDEX_TTL_MS + INCOMPLETE_RETRY_MS }
   return families
 }
 
@@ -313,7 +328,7 @@ async function loadSearchIndex(reach: SearchReach): Promise<IndexedProduct[]> {
     popularity: numberOrNull(row.popularity) ?? 0,
     head: headNoun(row.name),
   }))
-  indexCache = { products, at: Date.now() }
+  indexCache = { products, at: familiesComplete ? Date.now() : Date.now() - INDEX_TTL_MS + INCOMPLETE_RETRY_MS }
   return products
 }
 
@@ -634,6 +649,11 @@ export type ProductDetail = ProductSummary & {
   minimumOrder: number | null
   preOrderDispatch: string | null
   options: Array<{ name: string; values: string[] }>
+  /** How each colour on offer actually looks, read from its swatch: "Seat
+   *  Colour: Bisque looks salmon pink (pink, orange, coral, salmon)".
+   *  Null when the product has no colour swatches. */
+  colourGuide: string[] | null
+  colourNote: string | null
   priceRange: string | null
   variationCount: number
   /** The product's own code, for a caller who asks for it. Never volunteered. */
@@ -931,7 +951,7 @@ export async function getProductDetail(
 
   const config = await getShopConfigCached()
   const base = pageBase(config.productUrlStyle)
-  const [options, spreads, specifications, deliveryServices, forecast, questionsAnswered, found, accessories] = await Promise.all([
+  const [options, spreads, specifications, deliveryServices, forecast, questionsAnswered, found, accessories, colourGuide] = await Promise.all([
     loadOptions(productId),
     variationSpreads([productId]),
     loadSpecifications(productId),
@@ -940,6 +960,7 @@ export async function getProductDetail(
     loadProductFaqs(productId, row.faqs),
     wantedOptions ? findVariations(productId, wantedOptions, config.currencySymbol, quantity, base, row.slug, carriedFor(productId)) : Promise.resolve(null),
     loadAccessories(productId, config.currencySymbol, base).catch(() => null),
+    colourGuideFor(productId).catch(() => [] as string[]),
   ])
   const spread = spreads.get(productId) ?? null
   const weight = numberOrNull(row.weight)
@@ -956,6 +977,8 @@ export async function getProductDetail(
     minimumOrder: row.min_order_quantity && row.min_order_quantity > 1 ? row.min_order_quantity : null,
     preOrderDispatch: row.pre_order_dispatch_date ? row.pre_order_dispatch_date.toISOString().slice(0, 10) : null,
     options,
+    colourGuide: colourGuide.length > 0 ? colourGuide : null,
+    colourNote: colourGuide.length > 0 ? COLOUR_NOTE : null,
     priceRange: spread && options.length > 0 ? describePriceRange(spread, config.currencySymbol) : null,
     variationCount: spread?.count ?? 0,
     sku: row.sku?.trim() || null,
@@ -984,6 +1007,10 @@ export async function getProductDetail(
     accessories,
   }
 }
+
+/** How to use colourGuide. Shade names are often trade names ("Bisque",
+ *  "Harbour") that do not say the colour; the guide does, from the swatch. */
+const COLOUR_NOTE = 'colourGuide says how each colour actually looks, read from the shop\'s own swatch picture, and the plain colours a customer could call it. Shade names are often trade names that do not say the colour. When the caller asks for a colour, or describes one ("the lighter purple", "something pinkish"), go by colourGuide: offer every shade whose plain colours include it, and when a shade sits between two colours say so honestly ("Bisque is a salmon pink, a pinky orange"). Never say the product does not come in a colour while colourGuide lists a shade in it. If two shades fit a description, name both rather than picking one.'
 
 /** What the model must do about price, given what was asked. A listing sold in
  *  variations has no single price: until the caller's options pin one down, only
