@@ -16,6 +16,8 @@ import { canBuy, pickForSearch, type SearchVariation } from './search-variations
 import { headNoun, rankProducts, type IndexedProduct } from './search-rank'
 import { carryChoices, picksRef, settledOptions, type OptionPick as LabelledPick } from './partial-choice'
 import { pickVariations } from './variation-match'
+import { getDeductionRules } from '@/modules/shop/lib/db/suppliers'
+import { listingOrderSizeOffer, orderSizeOffer, ORDER_SIZE_OFFER_NOTE, type OrderSizeOffer, type OrderSizeRules } from './order-size-offer'
 import { resolveProductDeliveryOptions } from '@/modules/shop/lib/detail-delivery'
 import { getProductFaqCategoryChain } from '@/modules/shop/lib/db/catalogue'
 import { normaliseFaqSet } from '@/modules/shop/lib/faq'
@@ -640,6 +642,60 @@ type DetailRow = ProductRow & {
   pre_order_dispatch_date: Date | null
   min_order_quantity: number | null
   faqs: unknown
+  supplier: string | null
+  order_size_deduction: unknown
+}
+
+/** Reads the supplier thresholds behind shop's order-size deduction, for the
+ *  suppliers asked about, at most once each per get_product. Callers running
+ *  side by side share one read rather than the second finding the first's names
+ *  already asked for and taking the map before it is filled. Only made on a shop
+ *  that runs the feature. A failed read is no rules at all: the assistant then
+ *  quotes the ordinary price, as it always did, rather than a wrong one. */
+type OrderSizeRulesFor = (suppliers: ReadonlyArray<string | null>) => Promise<OrderSizeRules>
+
+function orderSizeRulesLoader(): OrderSizeRulesFor {
+  const rules = new Map<string, { supplier: string; threshold: number }>()
+  const reads = new Map<string, Promise<void>>()
+  return async (suppliers) => {
+    const names = [...new Set(suppliers.map((name) => name?.trim().toLowerCase() ?? ''))].filter((name) => name !== '')
+    const fresh = names.filter((name) => !reads.has(name))
+    if (fresh.length > 0) {
+      const read = getDeductionRules(fresh)
+        .catch(() => [])
+        .then((found) => {
+          for (const rule of found) rules.set(rule.supplier.trim().toLowerCase(), rule)
+        })
+      for (const name of fresh) reads.set(name, read)
+    }
+    await Promise.all(names.map((name) => reads.get(name)))
+    return rules
+  }
+}
+
+const NO_ORDER_SIZE_RULES: OrderSizeRulesFor = async () => new Map()
+
+/** The published bulk price across a listing's switched-on variations, before
+ *  one is chosen. Null on a listing none of whose variations carries one. */
+async function loadListingOffer(productId: string, enabled: boolean, rulesFor: OrderSizeRulesFor, symbol: string): Promise<OrderSizeOffer | null> {
+  if (!enabled || !(await tableExists('svr_variants'))) return null
+  const rows = await prisma.$queryRaw<Array<{ price: unknown; sale_price: unknown; supplier: string | null; order_size_deduction: unknown }>>`
+    SELECT child."price", child."sale_price", child."supplier", child."order_size_deduction"
+    FROM "svr_variants" sv JOIN "shp_products" child ON child."id" = sv."child_product_id"
+    WHERE sv."product_id" = ${productId} AND sv."enabled" = true AND child."status" = 'ACTIVE'
+    LIMIT 1000
+  `
+  if (!rows.some((row) => numberOrNull(row.order_size_deduction) !== null)) return null
+  const rules = await rulesFor(rows.map((row) => row.supplier))
+  return listingOrderSizeOffer(
+    rows.map((row) => ({
+      now: effectivePrice(numberOrNull(row.price) ?? 0, numberOrNull(row.sale_price)).now,
+      supplier: row.supplier,
+      deduction: numberOrNull(row.order_size_deduction),
+    })),
+    rules,
+    symbol,
+  )
 }
 
 export type ProductDetail = ProductSummary & {
@@ -661,6 +717,11 @@ export type ProductDetail = ProductSummary & {
   /** The cost and stock for the quantity asked about, when the item is settled
    *  (no variations, or one variation matched). Null otherwise. */
   quantityQuote: QuantityQuote | null
+  /** The shop's own published bulk price (shop's order-size deduction): the
+   *  item's price once the order is big enough, and whether the quantity asked
+   *  about gets it. On a listing not yet narrowed to one variation, the lowest
+   *  such price across its options. Null when nothing here carries one. */
+  orderSizeOffer: OrderSizeOffer | null
   /** The variations that fit the options asked for, each with its own id and
    *  exact price. Only present when get_product was given options. */
   matchingVariations: VariationMatch[] | null
@@ -731,6 +792,8 @@ export type VariationMatch = {
   sku: string | null
   /** Present when get_product was given a quantity. */
   quantityQuote: QuantityQuote | null
+  /** This variation's published bulk price, or null when it carries none. */
+  orderSizeOffer: OrderSizeOffer | null
 }
 
 type VariationRow = {
@@ -747,6 +810,8 @@ type VariationRow = {
   option_names: string[] | null
   option_values: string[] | null
   option_picks: unknown
+  supplier: string | null
+  order_size_deduction: unknown
 }
 
 const MAX_MATCHING_VARIATIONS = 8
@@ -820,11 +885,13 @@ async function findVariations(
   base: PageBase,
   listingSlug: string | null,
   carried: ReadonlyMap<string, string> = new Map(),
+  rulesFor: OrderSizeRulesFor = NO_ORDER_SIZE_RULES,
 ): Promise<VariationsFound | null> {
   if (!(await tableExists('svr_variants'))) return null
   const rows = await prisma.$queryRaw<VariationRow[]>`
     SELECT child."id", child."name", child."sku", child."price", child."sale_price", child."track_inventory",
            child."stock_count", child."low_stock_threshold", child."out_of_stock_behaviour", child."is_pre_order",
+           child."supplier", child."order_size_deduction",
            (SELECT array_agg(o."name" ORDER BY o."position", ov."position")
               FROM "svr_variant_values" vv
               JOIN "svr_option_values" ov ON ov."id" = vv."option_value_id"
@@ -853,6 +920,7 @@ async function findVariations(
     isPreOrder: row.is_pre_order,
   })
   const families = await loadFamilies().catch(() => new Map<string, string[]>())
+  const rules = await rulesFor(rows.map((row) => row.supplier))
   const candidates = rows.map((row) => {
     const optionNames = row.option_names ?? []
     const optionValues = row.option_values ?? []
@@ -878,6 +946,7 @@ async function findVariations(
       availability: stockSummary(stock),
       sku: row.sku?.trim() || null,
       quantityQuote: quantity === null ? null : quoteQuantity(quantity, now, symbol, stock),
+      orderSizeOffer: orderSizeOffer({ now, supplier: row.supplier, deduction: numberOrNull(row.order_size_deduction), rules, quantity, symbol }),
     }
   })
   const availableByOption = fits.length > matches.length
@@ -936,6 +1005,7 @@ export async function getProductDetail(
     SELECT p."id", p."name", p."slug", p."sku", p."price", p."sale_price", p."short_description", p."description", p."type",
            p."track_inventory", p."stock_count", p."low_stock_threshold", p."out_of_stock_behaviour",
            p."is_pre_order", p."pre_order_dispatch_date", p."min_order_quantity", p."faqs",
+           p."supplier", p."order_size_deduction",
            p."weight", p."weight_unit", p."dimension_l", p."dimension_w", p."dimension_h", p."dimension_unit",
            c."name" AS category_name
     FROM "shp_products" p
@@ -951,22 +1021,34 @@ export async function getProductDetail(
 
   const config = await getShopConfigCached()
   const base = pageBase(config.productUrlStyle)
-  const [options, spreads, specifications, deliveryServices, forecast, questionsAnswered, found, accessories, colourGuide] = await Promise.all([
+  const rulesFor = config.orderSizeDeductionEnabled ? orderSizeRulesLoader() : NO_ORDER_SIZE_RULES
+  const [options, spreads, specifications, deliveryServices, forecast, questionsAnswered, found, accessories, colourGuide, listingOffer] = await Promise.all([
     loadOptions(productId),
     variationSpreads([productId]),
     loadSpecifications(productId),
     loadDeliveryServices(productId, config.currencySymbol),
     loadDeliveryForecast(productId),
     loadProductFaqs(productId, row.faqs),
-    wantedOptions ? findVariations(productId, wantedOptions, config.currencySymbol, quantity, base, row.slug, carriedFor(productId)) : Promise.resolve(null),
+    wantedOptions ? findVariations(productId, wantedOptions, config.currencySymbol, quantity, base, row.slug, carriedFor(productId), rulesFor) : Promise.resolve(null),
     loadAccessories(productId, config.currencySymbol, base).catch(() => null),
     colourGuideFor(productId).catch(() => [] as string[]),
+    loadListingOffer(productId, config.orderSizeDeductionEnabled, rulesFor, config.currencySymbol).catch(() => null),
   ])
   const spread = spreads.get(productId) ?? null
   const weight = numberOrNull(row.weight)
   const neededDate = forecast && neededByWords ? neededByDate(neededByWords, forecast.today) : null
   const neededBy = neededDate && neededByWords ? { date: neededDate, label: neededByWords.trim().slice(0, 40) } : null
   const deliveryByVariation = forecast ? describeForecast(forecast, config.currencySymbol, config.taxMode, neededBy) : []
+  const now = effectivePrice(numberOrNull(row.price) ?? 0, numberOrNull(row.sale_price)).now
+  // The settled item's own offer: the product itself when it has no
+  // variations, the one variation the words picked out, otherwise the lowest
+  // across the listing's options.
+  const offer = !spread
+    ? orderSizeOffer({ now, supplier: row.supplier, deduction: numberOrNull(row.order_size_deduction), rules: await rulesFor([row.supplier]), quantity, symbol: config.currencySymbol })
+    : found && found.matches.length === 1 && found.total === 1
+      ? found.matches[0]?.orderSizeOffer ?? null
+      : listingOffer
+  const anyOffer = offer !== null || (found?.matches.some((match) => match.orderSizeOffer !== null) ?? false)
 
   return {
     ...toSummary(row, config.currencySymbol, base, spread),
@@ -983,7 +1065,7 @@ export async function getProductDetail(
     variationCount: spread?.count ?? 0,
     sku: row.sku?.trim() || null,
     quantityQuote: quantity !== null && !spread
-      ? quoteQuantity(quantity, effectivePrice(numberOrNull(row.price) ?? 0, numberOrNull(row.sale_price)).now, config.currencySymbol, {
+      ? quoteQuantity(quantity, now, config.currencySymbol, {
           trackInventory: row.track_inventory,
           stockCount: row.stock_count,
           lowStockThreshold: row.low_stock_threshold,
@@ -991,6 +1073,7 @@ export async function getProductDetail(
           isPreOrder: row.is_pre_order,
         })
       : null,
+    orderSizeOffer: offer,
     matchingVariations: found ? found.matches : null,
     chosenOptions: found?.chosen ?? null,
     availableByOption: found?.availableByOption ?? null,
@@ -1003,7 +1086,7 @@ export async function getProductDetail(
       : deliveryServices.length > 0
         ? `Delivery prices are ${priceBasis(config.taxMode)}. Times are working days, so weekends and bank holidays do not count.`
         : 'No delivery timing is published for this product. Do not guess one; offer a callback.',
-    priceNote: priceNote(spread, found, wantedOptions, priceBasis(config.taxMode), quantity, row.min_order_quantity),
+    priceNote: `${priceNote(spread, found, wantedOptions, priceBasis(config.taxMode), quantity, row.min_order_quantity)}${anyOffer ? ` ${ORDER_SIZE_OFFER_NOTE}` : ''}`,
     accessories,
   }
 }
