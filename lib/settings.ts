@@ -1,13 +1,15 @@
 import { prisma } from '@/lib/db/prisma'
 import { encryptSecret, tryDecryptSecret } from '@/lib/crypto/secrets'
 import { SILENCE_HANG_UP_DEFAULT_SECONDS } from './agent-config'
+import { loadElevenLabsKeys, loadOpenAiKey } from './ai-keys'
 
 // ---------------------------------------------------------------------------
-// Module settings, resolved env-first.
+// Module settings.
 //
-// The ElevenLabs key can come from an env var (a pre-provisioned install never
-// opens the settings screen) or from the singleton row, encrypted. Env wins, so
-// rotating the env var can never be shadowed by a stale row.
+// The API keys are NOT kept here: the AI module is the one home for every AI
+// key (env var first, then saved), and `apiKey` / `openaiApiKey` below are
+// filled from it (lib/ai-keys.ts). The old key columns on the singleton row are
+// left in place, unread, so a rollback finds them as they were.
 // ---------------------------------------------------------------------------
 
 /** The newest, most natural-sounding ElevenLabs model that agents can speak with
@@ -220,30 +222,18 @@ function toolIdMap(value: unknown): Record<string, string> {
   return out
 }
 
-export function envApiKey(): string | null {
-  return str(process.env.ELEVENLABS_API_KEY)
-}
-
-export function envOpenAiKey(): string | null {
-  return str(process.env.OPENAI_API_KEY)
-}
-
 async function readRow(): Promise<Row | null> {
   const rows = await prisma.$queryRaw<Row[]>`SELECT * FROM "acall_settings" WHERE "id" = 'singleton' LIMIT 1`
   return rows[0] ?? null
 }
 
 export async function getSettings(): Promise<AiCallSettings> {
-  const row = await readRow()
-  const fromEnv = envApiKey()
-  const openaiFromEnv = envOpenAiKey()
+  const [row, elevenlabs, openai] = await Promise.all([readRow(), loadElevenLabsKeys(), loadOpenAiKey()])
   const minutes = typeof row?.max_call_minutes === 'number' ? row.max_call_minutes : 15
   return {
     enabled: row?.enabled === true,
-    // tryDecryptSecret: a restored backup carries ciphertext written under
-    // another install's key, and "cannot read that" is a missing key.
-    apiKey: fromEnv ?? tryDecryptSecret(str(row?.api_key_encrypted)),
-    apiKeyFromEnv: !!fromEnv,
+    apiKey: elevenlabs.main?.apiKey ?? null,
+    apiKeyFromEnv: !!elevenlabs.main?.fromEnv,
     agentId: str(row?.agent_id),
     voiceId: str(row?.voice_id) ?? DEFAULT_VOICE_ID,
     ttsModel: str(row?.tts_model) ?? DEFAULT_TTS_MODEL,
@@ -264,8 +254,8 @@ export async function getSettings(): Promise<AiCallSettings> {
     syncedHash: str(row?.synced_hash) ?? '',
     syncedAt: row?.synced_at instanceof Date ? row.synced_at : null,
     engine: isEngine(row?.engine) ? row.engine : 'elevenlabs',
-    openaiApiKey: openaiFromEnv ?? tryDecryptSecret(str(row?.openai_api_key_encrypted)),
-    openaiApiKeyFromEnv: !!openaiFromEnv,
+    openaiApiKey: openai.apiKey,
+    openaiApiKeyFromEnv: openai.fromEnv,
     openaiProjectId: str(row?.openai_project_id) ?? '',
     openaiWebhookSecret: tryDecryptSecret(str(row?.openai_webhook_secret_encrypted)),
     liveVoice: str(row?.live_voice) ?? DEFAULT_LIVE_VOICE,
@@ -294,8 +284,6 @@ async function ensureRow(): Promise<void> {
 
 export type SettingsPatch = {
   enabled?: boolean
-  apiKey?: string
-  clearApiKey?: boolean
   voiceId?: string
   ttsModel?: string
   llm?: string
@@ -307,8 +295,6 @@ export type SettingsPatch = {
   maxCallMinutes?: number
   silenceHangUpSeconds?: number
   engine?: Engine
-  openaiApiKey?: string
-  clearOpenaiApiKey?: boolean
   openaiProjectId?: string
   openaiWebhookSecret?: string
   liveVoice?: string
@@ -321,12 +307,6 @@ export type SettingsPatch = {
  *  cannot build a SET list without losing the parameterisation. */
 export async function updateSettings(patch: SettingsPatch): Promise<void> {
   await ensureRow()
-  if (patch.clearApiKey) {
-    await prisma.$executeRaw`UPDATE "acall_settings" SET "api_key_encrypted" = NULL WHERE "id" = 'singleton'`
-  } else if (patch.apiKey) {
-    const encrypted = encryptSecret(patch.apiKey.trim())
-    await prisma.$executeRaw`UPDATE "acall_settings" SET "api_key_encrypted" = ${encrypted} WHERE "id" = 'singleton'`
-  }
   if (patch.enabled !== undefined) {
     await prisma.$executeRaw`UPDATE "acall_settings" SET "enabled" = ${patch.enabled} WHERE "id" = 'singleton'`
   }
@@ -364,12 +344,6 @@ export async function updateSettings(patch: SettingsPatch): Promise<void> {
   }
   if (patch.engine !== undefined) {
     await prisma.$executeRaw`UPDATE "acall_settings" SET "engine" = ${patch.engine} WHERE "id" = 'singleton'`
-  }
-  if (patch.clearOpenaiApiKey) {
-    await prisma.$executeRaw`UPDATE "acall_settings" SET "openai_api_key_encrypted" = NULL WHERE "id" = 'singleton'`
-  } else if (patch.openaiApiKey) {
-    const encrypted = encryptSecret(patch.openaiApiKey.trim())
-    await prisma.$executeRaw`UPDATE "acall_settings" SET "openai_api_key_encrypted" = ${encrypted} WHERE "id" = 'singleton'`
   }
   if (patch.openaiProjectId !== undefined) {
     await prisma.$executeRaw`UPDATE "acall_settings" SET "openai_project_id" = ${patch.openaiProjectId.trim()} WHERE "id" = 'singleton'`

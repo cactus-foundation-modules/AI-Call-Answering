@@ -35,7 +35,7 @@ export async function GET(request: NextRequest) {
   if (denied) return denied
 
   const { apiKey } = await getSettings()
-  if (!apiKey) return NextResponse.json({ voices: [], hasMore: false, note: 'Add your ElevenLabs API key to see its voices.' })
+  if (!apiKey) return NextResponse.json({ voices: [], hasMore: false, note: 'Add your ElevenLabs API key in the AI settings to see its voices.' })
   try {
     const params = request.nextUrl.searchParams
     if (params.get('source') === 'library') {
@@ -58,7 +58,7 @@ export async function POST(request: NextRequest) {
   const body = AddBody.safeParse(await request.json().catch(() => null))
   if (!body.success) return errorResponse('That voice could not be read. Try choosing it again.', 400)
   const { apiKey } = await getSettings()
-  if (!apiKey) return errorResponse('Add your ElevenLabs API key first.', 400)
+  if (!apiKey) return errorResponse('Add your ElevenLabs API key in the AI settings first.', 400)
   try {
     const id = await addLibraryVoice(apiKey, body.data)
     return NextResponse.json({ id })

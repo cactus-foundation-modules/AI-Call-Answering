@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db/prisma'
 import { encryptSecret, tryDecryptSecret } from '@/lib/crypto/secrets'
+import { loadElevenLabsKeys } from './ai-keys'
 import { ElevenLabsError } from './elevenlabs'
 import type { AiCallSettings } from './settings'
 
@@ -11,9 +12,15 @@ import type { AiCallSettings } from './settings'
 // main key first and then to each fallback in turn; the first that connects
 // takes it. If none does, the number's forwarding and voicemail take over, as
 // they always have.
+//
+// The KEYS live in the AI module (lib/ai-keys.ts), which owns adding, removing
+// and reordering them. What stays here is each fallback account's own state:
+// its agent, tools and webhook, in `acall_fallback_keys`, matched to the AI
+// module's key BY ID. A key with no state row yet simply has not been set up;
+// the row is made the first time setup has something to keep. A state row whose
+// key has gone is ignored, and never deleted: it is that account's only record
+// of the agent it made.
 // ---------------------------------------------------------------------------
-
-export const MAX_FALLBACK_KEYS = 5
 
 export type FallbackKey = {
   id: string
@@ -42,44 +49,40 @@ function toolIdMap(value: unknown): Record<string, string> {
   return out
 }
 
+/** The AI module's fallback keys, in its order, each with the state this module
+ *  holds for that account (none yet for a key never set up). */
 export async function listFallbackKeys(): Promise<FallbackKey[]> {
-  const rows = await prisma.$queryRaw<Row[]>`SELECT * FROM "acall_fallback_keys" ORDER BY "position", "created_at", "id"`
-  return rows.map((row) => ({
-    id: String(row.id),
-    label: str(row.label) ?? '',
-    apiKey: tryDecryptSecret(str(row.api_key_encrypted)),
-    agentId: str(row.agent_id),
-    postCallWebhookId: str(row.post_call_webhook_id),
-    webhookSecret: tryDecryptSecret(str(row.webhook_secret_encrypted)),
-    toolIds: toolIdMap(row.tool_ids),
-    syncedHash: str(row.synced_hash) ?? '',
-    syncedAt: row.synced_at instanceof Date ? row.synced_at : null,
-  }))
+  const [{ fallbacks }, rows] = await Promise.all([
+    loadElevenLabsKeys(),
+    prisma.$queryRaw<Row[]>`SELECT * FROM "acall_fallback_keys"`,
+  ])
+  const state = new Map(rows.map((row) => [String(row.id), row]))
+  return fallbacks.map((key) => {
+    const row = state.get(key.id)
+    return {
+      id: key.id,
+      label: key.label,
+      apiKey: key.apiKey,
+      agentId: str(row?.agent_id),
+      postCallWebhookId: str(row?.post_call_webhook_id),
+      webhookSecret: tryDecryptSecret(str(row?.webhook_secret_encrypted)),
+      toolIds: toolIdMap(row?.tool_ids),
+      syncedHash: str(row?.synced_hash) ?? '',
+      syncedAt: row?.synced_at instanceof Date ? row.synced_at : null,
+    }
+  })
 }
 
-/** False when the list is already full. */
-export async function addFallbackKey(label: string, apiKey: string): Promise<boolean> {
-  const counted = await prisma.$queryRaw<Array<{ n: bigint | number }>>`SELECT COUNT(*) AS n FROM "acall_fallback_keys"`
-  const count = Number(counted[0]?.n ?? 0)
-  if (count >= MAX_FALLBACK_KEYS) return false
-  const encrypted = encryptSecret(apiKey.trim())
-  await prisma.$executeRaw`
-    INSERT INTO "acall_fallback_keys" ("label", "api_key_encrypted", "position")
-    VALUES (${label.trim()}, ${encrypted}, ${count})
-  `
-  return true
-}
-
-export async function removeFallbackKey(id: string): Promise<void> {
-  await prisma.$executeRaw`DELETE FROM "acall_fallback_keys" WHERE "id" = ${id}`
-}
-
-/** Kept the moment ElevenLabs hands the signing secret over (shown once). */
+/** Kept the moment ElevenLabs hands the signing secret over (shown once). Makes
+ *  the account's state row if this is the first thing there is to keep. */
 export async function saveFallbackWebhook(id: string, webhookId: string, secret: string): Promise<void> {
   const encrypted = encryptSecret(secret)
   await prisma.$executeRaw`
-    UPDATE "acall_fallback_keys" SET "post_call_webhook_id" = ${webhookId}, "webhook_secret_encrypted" = ${encrypted}
-    WHERE "id" = ${id}
+    INSERT INTO "acall_fallback_keys" ("id", "post_call_webhook_id", "webhook_secret_encrypted")
+    VALUES (${id}, ${webhookId}, ${encrypted})
+    ON CONFLICT ("id") DO UPDATE SET
+      "post_call_webhook_id" = EXCLUDED."post_call_webhook_id",
+      "webhook_secret_encrypted" = EXCLUDED."webhook_secret_encrypted"
   `
 }
 
@@ -89,12 +92,13 @@ export async function saveFallbackProvisioned(
 ): Promise<void> {
   const toolIds = JSON.stringify(state.toolIds)
   await prisma.$executeRaw`
-    UPDATE "acall_fallback_keys" SET
-      "agent_id" = ${state.agentId},
-      "tool_ids" = ${toolIds}::jsonb,
-      "synced_hash" = ${state.syncedHash},
-      "synced_at" = CURRENT_TIMESTAMP
-    WHERE "id" = ${id}
+    INSERT INTO "acall_fallback_keys" ("id", "agent_id", "tool_ids", "synced_hash", "synced_at")
+    VALUES (${id}, ${state.agentId}, ${toolIds}::jsonb, ${state.syncedHash}, CURRENT_TIMESTAMP)
+    ON CONFLICT ("id") DO UPDATE SET
+      "agent_id" = EXCLUDED."agent_id",
+      "tool_ids" = EXCLUDED."tool_ids",
+      "synced_hash" = EXCLUDED."synced_hash",
+      "synced_at" = EXCLUDED."synced_at"
   `
 }
 

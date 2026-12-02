@@ -11,7 +11,8 @@ import type { TestDatabase, TestRole, VpsConfig } from '@/lib/backup/vps-databas
 // and fails for the first time on a live site.
 //
 // Covers every statement that touches this module's own tables: settings
-// (encrypted secrets, tool ids), number assignments, the call record from
+// (encrypted secrets, tool ids), the fallback accounts' agent state matched by id
+// to the AI module's keys, number assignments, the call record from
 // opening to completion (with the products it was about), the inbox
 // provider's listing, paging and thread, and the post-call filing. Shop reads are covered separately by running them
 // against a copy of a real catalogue; they never write.
@@ -25,6 +26,25 @@ import type { TestDatabase, TestRole, VpsConfig } from '@/lib/backup/vps-databas
 // A SKIP IS A FAIL for a release that touches this module's SQL.
 const shouldRun = process.env.RUN_AI_CALL_SQL === '1'
 const suite = shouldRun ? describe : describe.skip
+
+/** The AI module's `ai_keys` table, as its own migration defines it: the API
+ *  keys are read from there now, so the test needs the real shape. Only that
+ *  table is cut out of the file (the rest holds DO blocks the statement splitter
+ *  cannot cope with, and none of it is this module's business). */
+function aiKeysSql(): string[] {
+  const file = readFileSync(path.join(process.cwd(), 'modules', 'ai', 'migrations', '001_initial.sql'), 'utf8')
+  const start = file.indexOf('CREATE TABLE IF NOT EXISTS "ai_keys"')
+  const end = file.indexOf('CREATE TABLE IF NOT EXISTS "ai_settings"')
+  if (start < 0 || end < start) throw new Error('Could not find the ai_keys table in the AI module migration')
+  return file
+    .slice(start, end)
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('--'))
+    .join('\n')
+    .split(/;\s*\n/)
+    .map((statement) => statement.trim())
+    .filter(Boolean)
+}
 
 function moduleSql(): string[] {
   const dir = path.join(process.cwd(), 'modules', 'ai-call-answering', 'migrations')
@@ -58,6 +78,8 @@ suite('ai-call-answering SQL, against a real Postgres', () => {
     provider: typeof import('./conversation-provider')
     postCall: typeof import('./post-call')
     basket: typeof import('./phone-basket')
+    fallbackKeys: typeof import('./fallback-keys')
+    secrets: typeof import('@/lib/crypto/secrets')
   }
   let mod: Loaded
   let vps: typeof import('@/lib/backup/vps-database')
@@ -81,6 +103,8 @@ suite('ai-call-answering SQL, against a real Postgres', () => {
       provider: await import('./conversation-provider'),
       postCall: await import('./post-call'),
       basket: await import('./phone-basket'),
+      fallbackKeys: await import('./fallback-keys'),
+      secrets: await import('@/lib/crypto/secrets'),
     }
 
     for (let attempt = 0; ; attempt++) {
@@ -92,8 +116,18 @@ suite('ai-call-answering SQL, against a real Postgres', () => {
         await new Promise((r) => setTimeout(r, 2000))
       }
     }
+    for (const statement of aiKeysSql()) await mod.prisma.prisma.$executeRawUnsafe(statement)
     for (const statement of moduleSql()) await mod.prisma.prisma.$executeRawUnsafe(statement)
   }, 300_000)
+
+  /** Saves a key the way the AI module does: encrypted, with an order. */
+  async function saveAiKey(provider: string, apiKey: string, position: number, id?: string, label = ''): Promise<void> {
+    const encrypted = mod.secrets.encryptSecret(apiKey)
+    await mod.prisma.prisma.$executeRaw`
+      INSERT INTO "ai_keys" ("id", "provider", "label", "api_key_encrypted", "position")
+      VALUES (COALESCE(${id ?? null}::text, gen_random_uuid()::text), ${provider}, ${label}, ${encrypted}, ${position})
+    `
+  }
 
   afterAll(async () => {
     await mod?.prisma.prisma.$disconnect().catch(() => {})
@@ -115,8 +149,9 @@ suite('ai-call-answering SQL, against a real Postgres', () => {
   })
 
   it('round-trips settings, encrypted secrets and tool ids', async () => {
+    await saveAiKey('elevenlabs', 'sk_test_key', 0)
     await mod.settings.updateSettings({
-      apiKey: 'sk_test_key', businessName: 'Deskwell', voiceId: 'voice1', maxCallMinutes: 9,
+      businessName: 'Deskwell', voiceId: 'voice1', maxCallMinutes: 9,
       greeting: 'Hi', extraInstructions: 'Be nice', llm: 'claude-haiku-5-5', language: 'en',
     })
     await mod.settings.saveWebhook('wh_1', 'whsec_1')
@@ -133,11 +168,52 @@ suite('ai-call-answering SQL, against a real Postgres', () => {
     expect(settings.toolIds).toEqual({ search_products: 't1', lookup_order: 't2' })
     expect(settings.syncedAt).toBeInstanceOf(Date)
 
-    const raw = await mod.prisma.prisma.$queryRawUnsafe<Array<{ api_key_encrypted: string }>>('SELECT api_key_encrypted FROM acall_settings')
+    // Never written to this module's own key column any more.
+    const own = await mod.prisma.prisma.$queryRawUnsafe<Array<{ api_key_encrypted: string | null }>>('SELECT api_key_encrypted FROM acall_settings')
+    expect(own[0]?.api_key_encrypted).toBeNull()
+    const raw = await mod.prisma.prisma.$queryRawUnsafe<Array<{ api_key_encrypted: string }>>("SELECT api_key_encrypted FROM ai_keys WHERE provider = 'elevenlabs'")
     expect(raw[0]?.api_key_encrypted).not.toContain('sk_test_key')
 
-    await mod.settings.updateSettings({ clearApiKey: true })
+    await mod.prisma.prisma.$executeRawUnsafe("DELETE FROM ai_keys WHERE provider = 'elevenlabs'")
     expect((await mod.settings.getSettings()).apiKey).toBeNull()
+  })
+
+  it('matches each fallback account\'s agent state to the AI module\'s keys by id, making the row on demand', async () => {
+    await saveAiKey('elevenlabs', 'sk_main', 0)
+    await saveAiKey('elevenlabs', 'sk_second', 1, 'fb-second', 'Second account')
+    await saveAiKey('elevenlabs', 'sk_third', 2, 'fb-third')
+    // State from before the move: a row with its own (now unread) key, and one
+    // whose key has since been removed from the AI module.
+    const oldKey = mod.secrets.encryptSecret('sk_second_old')
+    await mod.prisma.prisma.$executeRaw`
+      INSERT INTO "acall_fallback_keys" ("id", "api_key_encrypted", "agent_id", "post_call_webhook_id") VALUES ('fb-second', ${oldKey}, 'agent_second', 'wh_second')
+    `
+    await mod.prisma.prisma.$executeRawUnsafe(`INSERT INTO "acall_fallback_keys" ("id", "api_key_encrypted", "agent_id") VALUES ('fb-gone', 'x', 'agent_gone')`)
+
+    const before = await mod.fallbackKeys.listFallbackKeys()
+    expect(before.map((f) => f.id)).toEqual(['fb-second', 'fb-third'])
+    expect(before[0]).toMatchObject({ label: 'Second account', apiKey: 'sk_second', agentId: 'agent_second', postCallWebhookId: 'wh_second' })
+    expect(before[1]).toMatchObject({ apiKey: 'sk_third', agentId: null })
+    expect((await mod.settings.getSettings()).apiKey).toBe('sk_main')
+
+    // The third has no state row yet: setup makes one, with no key of its own.
+    await mod.fallbackKeys.saveFallbackWebhook('fb-third', 'wh_third', 'whsec_third')
+    await mod.fallbackKeys.saveFallbackProvisioned('fb-third', { agentId: 'agent_third', toolIds: { lookup_order: 't9' }, syncedHash: 'h3' })
+    // And again: the second write updates the same row.
+    await mod.fallbackKeys.saveFallbackProvisioned('fb-third', { agentId: 'agent_third', toolIds: { lookup_order: 't9' }, syncedHash: 'h3' })
+    await mod.fallbackKeys.saveFallbackWebhook('fb-second', 'wh_second2', 'whsec_second')
+
+    const after = await mod.fallbackKeys.listFallbackKeys()
+    expect(after[1]).toMatchObject({ agentId: 'agent_third', postCallWebhookId: 'wh_third', webhookSecret: 'whsec_third', toolIds: { lookup_order: 't9' }, syncedHash: 'h3' })
+    expect(after[1]?.syncedAt).toBeInstanceOf(Date)
+    expect(after[0]).toMatchObject({ agentId: 'agent_second', postCallWebhookId: 'wh_second2', webhookSecret: 'whsec_second' })
+    const rows = await mod.prisma.prisma.$queryRawUnsafe<Array<{ id: string; api_key_encrypted: string | null }>>('SELECT id, api_key_encrypted FROM acall_fallback_keys ORDER BY id')
+    expect(rows.map((r) => r.id)).toEqual(['fb-gone', 'fb-second', 'fb-third'])
+    expect(rows.find((r) => r.id === 'fb-third')?.api_key_encrypted).toBeNull()
+
+    await mod.prisma.prisma.$executeRawUnsafe("DELETE FROM ai_keys WHERE provider = 'elevenlabs'")
+    await mod.prisma.prisma.$executeRawUnsafe("DELETE FROM acall_fallback_keys")
+    expect(await mod.fallbackKeys.listFallbackKeys()).toEqual([])
   })
 
   it('assigns numbers', async () => {
@@ -275,8 +351,9 @@ suite('ai-call-answering SQL, against a real Postgres', () => {
     const before = await mod.settings.getSettings()
     expect(before).toMatchObject({ engine: 'elevenlabs', openaiApiKey: null, openaiProjectId: '', liveVoice: 'marin', liveBackendModel: 'gpt-6-luna', liveRegion: 'global' })
     expect(mod.settings.liveReady(before)).toBe(false)
+    await saveAiKey('openai', 'sk-proj-test', 0)
     await mod.settings.updateSettings({
-      engine: 'gpt-live', openaiApiKey: 'sk-proj-test', openaiProjectId: 'proj_abc123', openaiWebhookSecret: 'whsec_c2VjcmV0',
+      engine: 'gpt-live', openaiProjectId: 'proj_abc123', openaiWebhookSecret: 'whsec_c2VjcmV0',
       liveVoice: 'cedar', liveBackendModel: 'gpt-6-sol', liveRegion: 'eu',
     })
     const after = await mod.settings.getSettings()
@@ -284,8 +361,10 @@ suite('ai-call-answering SQL, against a real Postgres', () => {
     expect(mod.settings.liveReady(after)).toBe(true)
     expect(mod.settings.engineReady(after)).toBe(true)
     const stored = await mod.prisma.prisma.$queryRawUnsafe<Array<{ k: string | null }>>(`SELECT openai_api_key_encrypted AS k FROM acall_settings`)
-    expect(stored[0]?.k).not.toContain('sk-proj-test')
-    await mod.settings.updateSettings({ clearOpenaiApiKey: true })
+    expect(stored[0]?.k).toBeNull()
+    const kept = await mod.prisma.prisma.$queryRawUnsafe<Array<{ k: string }>>(`SELECT api_key_encrypted AS k FROM ai_keys WHERE provider = 'openai'`)
+    expect(kept[0]?.k).not.toContain('sk-proj-test')
+    await mod.prisma.prisma.$executeRawUnsafe(`DELETE FROM ai_keys WHERE provider = 'openai'`)
     expect((await mod.settings.getSettings()).openaiApiKey).toBeNull()
     await expect(mod.prisma.prisma.$executeRawUnsafe(`UPDATE acall_settings SET engine = 'nonsense'`)).rejects.toThrow()
     await mod.settings.updateSettings({ engine: 'elevenlabs' })

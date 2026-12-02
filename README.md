@@ -37,14 +37,18 @@ The shop search and product look-up are copies of the chat assistant's (`modules
 
 ## Requirements
 
-- The **Twilio**, **Shop** and **Unified Inbox** modules.
-- For ElevenLabs: an ElevenLabs account with an API key that can use Agents, Voices and Workspace webhooks.
-- For GPT-Live: an OpenAI project with GPT-Live access, a project API key, and a webhook on that project. The site must run as a long-lived server (how Cactus sites are hosted): it keeps a connection to OpenAI open for the length of each call.
-- `ENCRYPTION_KEY` set on the site (keys are stored encrypted). Optionally `ELEVENLABS_API_KEY` / `OPENAI_API_KEY` instead of pasting the keys in.
+- The **AI**, **Twilio**, **Shop** and **Unified Inbox** modules. Install **AI** first: it is where every API key lives.
+- For ElevenLabs: an ElevenLabs account with an API key (saved in the AI module) that can use Agents, Voices and Workspace webhooks.
+- For GPT-Live: an OpenAI project with GPT-Live access, a project API key (saved in the AI module), and a webhook on that project. The site must run as a long-lived server (how Cactus sites are hosted): it keeps a connection to OpenAI open for the length of each call.
+- `ENCRYPTION_KEY` set on the site (keys are stored encrypted).
+
+### API keys live in the AI module
+
+This module keeps no keys of its own any more. The ElevenLabs key, its fallback keys and the OpenAI key are all added, replaced, removed and reordered under **Settings > AI**, and `ELEVENLABS_API_KEY` / `OPENAI_API_KEY` set on the site are read there too. The **API keys** card on this module's tab only shows which key is in use and links across. Keys this module already held are carried across to the AI module automatically when it is installed, so nobody pastes a key in twice. The old key columns are left untouched in this module's tables, unread. Each fallback key's own assistant (agent, tools and webhook) is still remembered here, matched to the key by id.
 
 ## Setting it up
 
-1. In **Settings > AI Call Answering > Assistant**, paste the ElevenLabs key, pick a voice, set your business name, and press **Set up the assistant**. That creates the agent, its tools and the post-call webhook at ElevenLabs. Press it again whenever you change the voice or wording.
+1. In **Settings > AI Call Answering > Assistant**, make sure the ElevenLabs key is saved in **Settings > AI**, pick a voice, set your business name, and press **Set up the assistant**. That creates the agent, its tools and the post-call webhook at ElevenLabs. Press it again whenever you change the voice or wording.
 2. In the **Twilio** tab, make sure the number has call handling on (forwarding or voicemail). That is what points the number at your site.
 3. In **Phone numbers**, tick the numbers the assistant should answer, and choose whether it answers every call or only when the number is shut or nothing would ring.
 4. Switch the assistant **on**.
@@ -52,7 +56,7 @@ The shop search and product look-up are copies of the chat assistant's (`modules
 ### Using GPT-Live instead
 
 1. In **Assistant**, set **Voice engine** to OpenAI GPT-Live 1.
-2. Paste the OpenAI project key and the project ID (`proj_...`, under Settings > Project > General).
+2. Make sure the OpenAI project key is saved in **Settings > AI**, then enter the project ID (`proj_...`, under Settings > Project > General).
 3. In that OpenAI project, under Settings > Webhooks, add an endpoint at the address the tab shows (`/api/m/ai-call-answering/webhooks/openai-live`) for the `live.transport.incoming` event, and paste its signing secret (`whsec_...`) into the tab.
 4. Pick a voice and a thinking model, **Save changes**, and switch the assistant on. There is nothing to press at OpenAI: every call is given the current wording as it arrives.
 
@@ -93,7 +97,7 @@ Calls from other agents in the same ElevenLabs workspace are ignored.
 
 ### Fallback keys
 
-ElevenLabs credit runs out per account. Under **Settings > AI Call Answering > Assistant > Fallback ElevenLabs keys** you can add up to five keys from other ElevenLabs accounts. Press **Update the assistant** and each gets its own agent, tools and post-call webhook. A call goes to the main key first; if ElevenLabs refuses it (out of credit, over its limit, key rejected) or is too slow, the next key is tried, and a refused key is tried last for five minutes. If none connects, forwarding and voicemail take the call as before. Finished calls from any of the accounts are filed. The chosen voice must exist on every account.
+ElevenLabs credit runs out per account. Under **Settings > AI** you can add up to five more ElevenLabs keys from other ElevenLabs accounts; they appear under **Settings > AI Call Answering > Assistant > Fallback ElevenLabs keys** with their set-up status. Press **Update the assistant** and each gets its own agent, tools and post-call webhook. A call goes to the main key first; if ElevenLabs refuses it (out of credit, over its limit, key rejected) or is too slow, the next key is tried, and a refused key is tried last for five minutes. If none connects, forwarding and voicemail take the call as before. Finished calls from any of the accounts are filed. The chosen voice must exist on every account.
 
 ## Costs
 

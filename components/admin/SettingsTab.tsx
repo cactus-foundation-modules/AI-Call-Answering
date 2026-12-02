@@ -16,6 +16,7 @@ import { TabStrip } from '@/components/admin/TabStrip'
 import { useTabParam } from '@/components/admin/useTabParam'
 import { SettingsHeaderActions, SettingsHeaderStatus } from '@/components/admin/SettingsHeaderActions'
 import { InfoTip } from '@/components/admin/InfoTip'
+import { useAdminPath } from '@/components/admin/AdminPathContext'
 import type { ModuleSettingsTabProps } from '@/lib/modules/hosted-settings'
 import { VoicePicker, type Voice } from './VoicePicker'
 import { LiveVoicePicker, type LiveVoice } from './LiveVoicePicker'
@@ -23,7 +24,6 @@ import { EXTRA_INSTRUCTIONS_MAX_LENGTH, findInstructionConflicts } from '@/modul
 
 const SETTINGS_API = '/api/m/ai-call-answering/admin/settings'
 const SYNC_API = '/api/m/ai-call-answering/admin/sync'
-const FALLBACK_KEYS_API = '/api/m/ai-call-answering/admin/fallback-keys'
 const VOICES_API = '/api/m/ai-call-answering/admin/voices'
 const NUMBERS_API = '/api/m/ai-call-answering/admin/numbers'
 const CALLS_API = '/api/m/ai-call-answering/admin/calls'
@@ -33,8 +33,11 @@ type Choice = { id: string; label: string }
 
 type State = {
   enabled: boolean
+  keys: {
+    elevenlabs: { configured: boolean; fromEnv: boolean; hint: string | null; fallbackCount: number }
+    openai: { configured: boolean; fromEnv: boolean; hint: string | null }
+  }
   hasApiKey: boolean
-  apiKeyFromEnv: boolean
   voiceId: string
   ttsModel: string
   llm: string
@@ -58,11 +61,9 @@ type State = {
   silenceHangUpMinSeconds: number
   silenceHangUpMaxSeconds: number
   fallbackKeys: Array<{ id: string; label: string; isSetUp: boolean; needsSetup: boolean }>
-  maxFallbackKeys: number
   engine: Engine
   engines: Array<{ id: Engine; label: string }>
   hasOpenaiApiKey: boolean
-  openaiApiKeyFromEnv: boolean
   openaiProjectId: string
   hasOpenaiWebhookSecret: boolean
   liveVoice: string
@@ -80,7 +81,6 @@ type Engine = 'elevenlabs' | 'gpt-live'
 type LiveRegion = 'global' | 'eu' | 'in'
 
 type Draft = {
-  apiKey: string
   voiceId: string
   ttsModel: string
   llm: string
@@ -92,7 +92,6 @@ type Draft = {
   maxCallMinutes: number
   silenceHangUpSeconds: number
   engine: Engine
-  openaiApiKey: string
   openaiProjectId: string
   openaiWebhookSecret: string
   liveVoice: string
@@ -134,9 +133,6 @@ type SubTab = (typeof SUB_TABS)[number]['key']
 
 function draftOf(state: State): Draft {
   return {
-    // Never seeded from the server: the key is not sent back, and an empty box
-    // means "leave whatever is saved alone".
-    apiKey: '',
     voiceId: state.voiceId,
     ttsModel: state.ttsModel,
     llm: state.llm,
@@ -148,8 +144,7 @@ function draftOf(state: State): Draft {
     maxCallMinutes: state.maxCallMinutes,
     silenceHangUpSeconds: state.silenceHangUpSeconds,
     engine: state.engine,
-    // Secrets are never sent back, as with the ElevenLabs key.
-    openaiApiKey: '',
+    // Secrets are never sent back: an empty box means "leave whatever is saved alone".
     openaiProjectId: state.openaiProjectId,
     openaiWebhookSecret: '',
     liveVoice: state.liveVoice,
@@ -157,6 +152,13 @@ function draftOf(state: State): Draft {
     liveRegion: state.liveRegion,
     liveTypingSound: state.liveTypingSound,
   }
+}
+
+/** What may be said about a key: that it is there and how it ends, never the key. */
+function keyLine(status: { configured: boolean; fromEnv: boolean; hint: string | null }): string {
+  if (status.fromEnv) return 'Set by an environment variable.'
+  if (status.configured) return status.hint ? `Saved, ending ${status.hint}.` : 'Saved.'
+  return 'Not set yet.'
 }
 
 async function readError(res: Response, fallback: string): Promise<string> {
@@ -172,8 +174,7 @@ function AssistantSection() {
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
-  const [fallbackLabel, setFallbackLabel] = useState('')
-  const [fallbackKey, setFallbackKey] = useState('')
+  const adminPath = useAdminPath()
 
   const load = useCallback(async () => {
     try {
@@ -259,8 +260,6 @@ function AssistantSection() {
       liveRegion: draft.liveRegion,
       liveTypingSound: draft.liveTypingSound,
     }
-    if (draft.apiKey.trim()) body.apiKey = draft.apiKey.trim()
-    if (draft.openaiApiKey.trim()) body.openaiApiKey = draft.openaiApiKey.trim()
     if (draft.openaiWebhookSecret.trim()) body.openaiWebhookSecret = draft.openaiWebhookSecret.trim()
     return body
   }
@@ -286,36 +285,6 @@ function AssistantSection() {
       return null
     }
     return 'The assistant is set up with these settings.'
-  })
-
-  const addFallback = () => run(async () => {
-    const res = await fetch(FALLBACK_KEYS_API, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ label: fallbackLabel, apiKey: fallbackKey }),
-    })
-    if (!res.ok) {
-      setErr(await readError(res, 'Could not add that key.'))
-      return null
-    }
-    setFallbackLabel('')
-    setFallbackKey('')
-    await load()
-    return 'Key added. Press Update the assistant to get it ready.'
-  })
-
-  const removeFallback = (id: string) => run(async () => {
-    const res = await fetch(FALLBACK_KEYS_API, {
-      method: 'DELETE',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id }),
-    })
-    if (!res.ok) {
-      setErr(await readError(res, 'Could not remove that key.'))
-      return null
-    }
-    await load()
-    return 'Key removed.'
   })
 
   const toggle = (enabled: boolean) => run(async () => {
@@ -371,7 +340,7 @@ function AssistantSection() {
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
             {!live && (
-              <button type="button" className="btn btn-primary" onClick={setUp} disabled={busy || (!saved.hasApiKey && !draft.apiKey.trim())}>
+              <button type="button" className="btn btn-primary" onClick={setUp} disabled={busy || !saved.hasApiKey}>
                 {saved.isSetUp ? 'Update the assistant' : 'Set up the assistant'}
               </button>
             )}
@@ -404,34 +373,6 @@ function AssistantSection() {
                 reuse them from its prompt cache rather than charge for reading them afresh each time.
               </InfoTip>
             </div>
-            {saved.openaiApiKeyFromEnv ? (
-              <div className="alert alert-info">
-                The key is set on this site&rsquo;s hosting (<code>OPENAI_API_KEY</code>), so there is nothing to type in.
-              </div>
-            ) : (
-              <div className="field">
-                <label>OpenAI API key</label>
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={draft.openaiApiKey}
-                  placeholder={saved.hasOpenaiApiKey ? 'A key is saved. Type a new one to replace it.' : 'Paste your key here'}
-                  onChange={(e) => set('openaiApiKey', e.target.value)}
-                />
-                <p className="field-hint">
-                  A project key from <strong>platform.openai.com</strong>, made in the same project as the webhook below.
-                  Stored encrypted and never shown again.
-                  {saved.hasOpenaiApiKey && (
-                    <>
-                      {' '}
-                      <button type="button" className="btn btn-link btn-sm" disabled={busy} onClick={() => { void run(async () => (await patch({ clearOpenaiApiKey: true })) ? 'Key removed.' : null) }}>
-                        Remove the saved key
-                      </button>
-                    </>
-                  )}
-                </p>
-              </div>
-            )}
             <div className="field">
               <label>Project ID</label>
               <input type="text" value={draft.openaiProjectId} placeholder="proj_..." style={{ maxWidth: '24rem' }} onChange={(e) => set('openaiProjectId', e.target.value)} />
@@ -456,7 +397,7 @@ function AssistantSection() {
               <LiveVoicePicker
                 value={draft.liveVoice}
                 voices={saved.liveVoices}
-                canPreview={saved.hasOpenaiApiKey || saved.openaiApiKeyFromEnv}
+                canPreview={saved.hasOpenaiApiKey}
                 onSelect={(id) => set('liveVoice', id)}
               />
             </div>
@@ -491,40 +432,36 @@ function AssistantSection() {
           </div>
         )}
 
-        {!liveDraft && (
         <div className="card">
-          <div className="card-title">ElevenLabs</div>
-          {saved.apiKeyFromEnv ? (
-            <div className="alert alert-info">
-              The key is set on this site&rsquo;s hosting (<code>ELEVENLABS_API_KEY</code>), so there is nothing to type in.
-            </div>
-          ) : (
-            <div className="field">
-              <label>ElevenLabs API key</label>
-              <input
-                type="password"
-                autoComplete="off"
-                value={draft.apiKey}
-                placeholder={saved.hasApiKey ? 'A key is saved. Type a new one to replace it.' : 'Paste your key here'}
-                onChange={(e) => set('apiKey', e.target.value)}
-              />
+          <div className="card-title">
+            API keys
+            <InfoTip>
+              Every AI key on this site is kept in one place, the AI settings tab, so a key is pasted in once and shared
+              by everything that needs it. Add, replace, remove or reorder them there; this page only shows which ones
+              the assistant will use. Keys are stored encrypted and never shown in full.
+            </InfoTip>
+          </div>
+          <div className="field">
+            <label>{liveDraft ? 'OpenAI' : 'ElevenLabs'}</label>
+            <p className="field-hint">
+              <strong>{liveDraft ? keyLine(saved.keys.openai) : keyLine(saved.keys.elevenlabs)}</strong>
+              {!liveDraft && saved.keys.elevenlabs.configured && saved.keys.elevenlabs.fallbackCount > 0
+                ? ` Plus ${saved.keys.elevenlabs.fallbackCount} fallback key${saved.keys.elevenlabs.fallbackCount === 1 ? '' : 's'}.`
+                : ''}
+            </p>
+            {liveDraft ? (
+              <p className="field-hint">
+                A project key from <strong>platform.openai.com</strong>, made in the same project as the webhook below.
+              </p>
+            ) : (
               <p className="field-hint">
                 From <strong>elevenlabs.io</strong>, under Developers, API Keys. It needs access to Agents (read and write),
-                Voices (read) and Workspace webhooks. It is stored encrypted and never shown again.
-                {saved.hasApiKey && (
-                  <>
-                    {' '}
-                    <button type="button" className="btn btn-link btn-sm" disabled={busy} onClick={() => { void run(async () => (await patch({ clearApiKey: true })) ? 'Key removed.' : null) }}>
-                      Remove the saved key
-                    </button>
-                  </>
-                )}
+                Voices (read) and Workspace webhooks.
               </p>
-            </div>
-          )}
+            )}
+          </div>
+          <a className="btn btn-secondary btn-sm" href={`/${adminPath}/config?tab=ai`}>Manage keys in AI settings</a>
         </div>
-
-        )}
 
         {!liveDraft && (
         <div className="card">
@@ -532,48 +469,26 @@ function AssistantSection() {
             Fallback ElevenLabs keys
             <InfoTip>
               ElevenLabs credit is used up per account. If the main key is refused (out of credit, over its limit or no
-              longer valid), each call is offered to these keys in turn, in the order listed. Each key should belong to
-              a different ElevenLabs account, and each gets its own assistant made by Set up the assistant.
+              longer valid), each call is offered to the other ElevenLabs keys in turn, in the order set in the AI
+              settings. Each key should belong to a different ElevenLabs account, and each gets its own assistant made by
+              Set up the assistant. The voice chosen below has to exist on that account too; a voice from the shared
+              library is added to it for you.
             </InfoTip>
           </div>
           {saved.fallbackKeys.length === 0 ? (
-            <p className="field-hint">None yet. The assistant uses the main key only.</p>
+            <p className="field-hint">None yet. The assistant uses the main key only. Fallback keys are added in the AI settings.</p>
           ) : (
-            <ol style={{ paddingLeft: '1.25rem', margin: '0 0 0.75rem' }}>
+            <ol style={{ paddingLeft: '1.25rem', margin: 0 }}>
               {saved.fallbackKeys.map((key, index) => (
                 <li key={key.id} style={{ marginBottom: '0.35rem' }}>
                   <strong>{key.label || `Fallback key ${index + 1}`}</strong>
                   {' - '}
                   {!key.isSetUp ? 'not set up yet' : key.needsSetup ? 'set up, but settings have changed since' : 'ready'}
-                  {' '}
-                  <button type="button" className="btn btn-link btn-sm" disabled={busy} onClick={() => { void removeFallback(key.id) }}>
-                    Remove
-                  </button>
                 </li>
               ))}
             </ol>
           )}
-          {saved.fallbackKeys.length < saved.maxFallbackKeys && (
-            <>
-              <div className="field">
-                <label>Name (so you can tell them apart)</label>
-                <input type="text" value={fallbackLabel} maxLength={60} placeholder="e.g. Second account" onChange={(e) => setFallbackLabel(e.target.value)} />
-              </div>
-              <div className="field">
-                <label>Fallback API key</label>
-                <input type="password" autoComplete="off" value={fallbackKey} placeholder="Paste the key here" onChange={(e) => setFallbackKey(e.target.value)} />
-                <p className="field-hint">
-                  Same permissions as the main key. It is stored encrypted and never shown again. The voice chosen below
-                  has to exist on that account too; a voice from the shared library must be added to it first.
-                </p>
-              </div>
-              <button type="button" className="btn btn-secondary" onClick={addFallback} disabled={busy || !fallbackKey.trim() || !saved.hasApiKey}>
-                Add fallback key
-              </button>
-            </>
-          )}
         </div>
-
         )}
 
         <div className="card">

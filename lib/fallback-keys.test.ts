@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 
-vi.mock('@/lib/db/prisma', () => ({ prisma: {} }))
+const { listAiKeys, queryRaw } = vi.hoisted(() => ({ listAiKeys: vi.fn(), queryRaw: vi.fn() }))
+
+vi.mock('@/lib/db/prisma', () => ({ prisma: { $queryRaw: queryRaw } }))
 vi.mock('@/lib/crypto/secrets', () => ({ encryptSecret: (v: string) => v, tryDecryptSecret: (v: string | null) => v }))
+vi.mock('@/modules/ai/lib/keys', () => ({ listAiKeys, getAiKeyStatus: vi.fn() }))
 
 import { ElevenLabsError } from './elevenlabs'
 import {
@@ -10,6 +13,7 @@ import {
   isKeyProblem,
   knownOutOfCredit,
   knownAgentIds,
+  listFallbackKeys,
   orderCandidates,
   webhookSecrets,
   type FallbackKey,
@@ -82,5 +86,32 @@ describe('knownOutOfCredit', () => {
   })
   it('tries the call when the allowance cannot be read', async () => {
     expect(await knownOutOfCredit({ ...candidate, id: 'unknown' }, async () => null)).toBe(false)
+  })
+})
+
+describe('listFallbackKeys', () => {
+  const entry = (id: string, apiKey: string | null, label = '') => ({ id, label, apiKey, fromEnv: false })
+
+  it('takes the keys from the AI module and the agent state from this module, matched by id', async () => {
+    listAiKeys.mockResolvedValue([entry('main', 'k-main'), entry('a', 'k-a', 'Second account'), entry('b', 'k-b')])
+    queryRaw.mockResolvedValue([
+      { id: 'a', agent_id: 'agent-a', post_call_webhook_id: 'wh-a', webhook_secret_encrypted: 'secret-a', tool_ids: { t: '1' }, synced_hash: 'h', synced_at: new Date(0) },
+      // A key that has gone from the AI module: ignored, never listed.
+      { id: 'gone', agent_id: 'agent-gone', post_call_webhook_id: 'wh-gone', webhook_secret_encrypted: 'secret-gone', tool_ids: {}, synced_hash: '', synced_at: null },
+    ])
+    const out = await listFallbackKeys()
+    expect(out.map((f) => f.id)).toEqual(['a', 'b'])
+    expect(out[0]).toMatchObject({ label: 'Second account', apiKey: 'k-a', agentId: 'agent-a', postCallWebhookId: 'wh-a', webhookSecret: 'secret-a', toolIds: { t: '1' }, syncedHash: 'h' })
+    expect(out[1]).toMatchObject({ apiKey: 'k-b', agentId: null, postCallWebhookId: null, webhookSecret: null, toolIds: {}, syncedHash: '', syncedAt: null })
+  })
+
+  it('has no fallbacks when only a main key exists, and none when the AI module cannot be read', async () => {
+    queryRaw.mockResolvedValue([])
+    listAiKeys.mockResolvedValue([entry('main', 'k-main')])
+    expect(await listFallbackKeys()).toEqual([])
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {})
+    listAiKeys.mockRejectedValue(new Error('no table'))
+    expect(await listFallbackKeys()).toEqual([])
+    quiet.mockRestore()
   })
 })

@@ -22,7 +22,7 @@ export async function GET(request: NextRequest) {
   const query = Query.safeParse({ voice: request.nextUrl.searchParams.get('voice') ?? '' })
   if (!query.success) return errorResponse('That voice name could not be read.', 400)
   const settings = await getSettings()
-  if (!settings.openaiApiKey) return errorResponse('Add your OpenAI API key and save first.', 400)
+  if (!settings.openaiApiKey) return errorResponse('Add your OpenAI API key in the AI settings first.', 400)
 
   try {
     const wav = await getVoicePreview(settings.openaiApiKey, query.data.voice, previewLine(settings.businessName))

@@ -6,7 +6,8 @@ import { getSessionFromCookie } from '@/lib/auth/session'
 import { hasPermission } from '@/lib/permissions/check'
 import { errorResponse } from '@/lib/utils'
 import { assistantNeedsSetup, autoResyncDue, fallbackNeedsSetup, postCallWebhookUrl } from '@/modules/ai-call-answering/lib/agent-sync'
-import { MAX_FALLBACK_KEYS, listFallbackKeys } from '@/modules/ai-call-answering/lib/fallback-keys'
+import { listFallbackKeys } from '@/modules/ai-call-answering/lib/fallback-keys'
+import { loadKeysSummary } from '@/modules/ai-call-answering/lib/ai-keys'
 import { EXTRA_INSTRUCTIONS_MAX_LENGTH } from '@/modules/ai-call-answering/lib/instruction-conflicts'
 import {
   ENGINES,
@@ -42,12 +43,16 @@ async function guard() {
 async function currentState() {
   const settings = await getSettings()
   const siteUrl = getSiteUrl()
-  const fallbacks = await listFallbackKeys()
+  const [fallbacks, keys] = await Promise.all([listFallbackKeys(), loadKeysSummary()])
   return {
     enabled: settings.enabled,
-    // The key itself never goes back to the browser - only whether there is one.
+    // The keys live in the AI module. Only what may be said about them goes back
+    // to the browser: whether there is one, where it came from, how it ends.
+    keys: {
+      elevenlabs: { configured: keys.elevenlabs.configured, fromEnv: keys.elevenlabs.fromEnv, hint: keys.elevenlabs.hint, fallbackCount: Math.max(keys.elevenlabs.count - 1, 0) },
+      openai: { configured: keys.openai.configured, fromEnv: keys.openai.fromEnv, hint: keys.openai.hint },
+    },
     hasApiKey: !!settings.apiKey,
-    apiKeyFromEnv: settings.apiKeyFromEnv,
     voiceId: settings.voiceId,
     ttsModel: settings.ttsModel,
     llm: settings.llm,
@@ -70,7 +75,6 @@ async function currentState() {
       isSetUp: !!f.agentId,
       needsSetup: fallbackNeedsSetup(settings, f, siteUrl),
     })),
-    maxFallbackKeys: MAX_FALLBACK_KEYS,
     syncedAt: settings.syncedAt ? settings.syncedAt.toISOString() : null,
     webhookUrl: postCallWebhookUrl(siteUrl),
     ttsModels: TTS_MODEL_CHOICES,
@@ -81,9 +85,8 @@ async function currentState() {
     silenceHangUpMaxSeconds: SILENCE_HANG_UP_MAX_SECONDS,
     engine: settings.engine,
     engines: ENGINE_CHOICES,
-    // As with ElevenLabs: whether there is a key and a secret, never the values.
+    // Whether there is a webhook secret, never the value.
     hasOpenaiApiKey: !!settings.openaiApiKey,
-    openaiApiKeyFromEnv: settings.openaiApiKeyFromEnv,
     openaiProjectId: settings.openaiProjectId,
     hasOpenaiWebhookSecret: !!settings.openaiWebhookSecret,
     liveVoice: settings.liveVoice,
@@ -105,7 +108,6 @@ export async function GET() {
 }
 
 const FIELD_LABELS: Record<string, string> = {
-  apiKey: 'API key',
   voiceId: 'Voice',
   ttsModel: 'Voice model',
   llm: 'Language model',
@@ -117,10 +119,7 @@ const FIELD_LABELS: Record<string, string> = {
   maxCallMinutes: 'Maximum call length',
   silenceHangUpSeconds: 'Hang up after silence',
   enabled: 'Switch on/off',
-  clearApiKey: 'Clear API key',
   engine: 'Voice engine',
-  openaiApiKey: 'OpenAI API key',
-  clearOpenaiApiKey: 'Clear OpenAI API key',
   openaiProjectId: 'OpenAI project ID',
   openaiWebhookSecret: 'OpenAI webhook signing secret',
   liveVoice: 'GPT-Live voice',
@@ -151,10 +150,10 @@ function describeIssue(issue: z.ZodIssue): string {
   }
 }
 
+// Key fields are not part of this body any more: the AI module owns the keys. A
+// client that still sends one has it ignored (zod drops unknown fields).
 const Body = z.object({
   enabled: z.boolean().optional(),
-  apiKey: z.string().trim().min(1).max(500).optional(),
-  clearApiKey: z.boolean().optional(),
   voiceId: z.string().trim().min(1).max(100).optional(),
   ttsModel: z.string().trim().min(1).max(100).optional(),
   llm: z.string().trim().min(1).max(100).optional(),
@@ -170,8 +169,6 @@ const Body = z.object({
     `is 0 (off) or between ${SILENCE_HANG_UP_MIN_SECONDS} and ${SILENCE_HANG_UP_MAX_SECONDS} seconds`,
   ).optional(),
   engine: z.enum(ENGINES).optional(),
-  openaiApiKey: z.string().trim().min(1).max(500).optional(),
-  clearOpenaiApiKey: z.boolean().optional(),
   // Empty clears it; otherwise the shape OpenAI shows under Settings > Project.
   openaiProjectId: z.string().trim().max(100).regex(/^(proj_[A-Za-z0-9]+)?$/, 'starts with proj_ and has only letters and numbers after it').optional(),
   openaiWebhookSecret: z.string().trim().min(1).max(500).regex(/^whsec_[A-Za-z0-9+/=]+$/, 'starts with whsec_').optional(),

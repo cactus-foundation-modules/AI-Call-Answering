@@ -193,7 +193,7 @@ export type FallbackFailure = { label: string; message: string }
 
 export async function provisionAssistant(): Promise<{ agentId: string; created: boolean; fallbackFailures: FallbackFailure[] }> {
   const settings = await getSettings()
-  if (!settings.apiKey) throw new SetupError('Add your ElevenLabs API key first.')
+  if (!settings.apiKey) throw new SetupError('Add your ElevenLabs API key in the AI settings first.')
   if (!settings.voiceId) throw new SetupError('Choose a voice first.')
   const apiKey = settings.apiKey
   const siteUrl = getSiteUrl()
@@ -230,7 +230,7 @@ export async function provisionAssistant(): Promise<{ agentId: string; created: 
   for (const [index, fallback] of (await listFallbackKeys()).entries()) {
     const label = fallback.label || `Fallback key ${index + 1}`
     if (!fallback.apiKey) {
-      fallbackFailures.push({ label, message: 'The saved key cannot be read. Remove it and add it again.' })
+      fallbackFailures.push({ label, message: 'The saved key cannot be read. Remove it in the AI settings and add it again.' })
       continue
     }
     try {
