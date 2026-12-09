@@ -12,6 +12,9 @@ describe('stockSummary', () => {
     expect(stockSummary({ ...base, stockCount: 2 })).toBe('in stock, but only a few left')
     expect(stockSummary({ ...base, stockCount: 0 })).toBe('out of stock right now')
     expect(stockSummary({ ...base, stockCount: 0, outOfStockBehaviour: 'ALLOW' })).toBe('out of stock right now but can still be ordered')
+    expect(stockSummary({ ...base, stockCount: 0, restockDue: 'Tuesday the 15th of December' })).toBe('out of stock right now; due back in stock on Tuesday the 15th of December')
+    expect(stockSummary({ ...base, stockCount: 0, outOfStockBehaviour: 'ALLOW', restockDue: 'Friday the 8th of January 2027' })).toBe('out of stock right now but can still be ordered; due back in stock on Friday the 8th of January 2027')
+    expect(stockSummary({ ...base, stockCount: 5, restockDue: 'Tuesday the 15th of December' })).toBe('in stock')
   })
   it('puts pre-order first', () => {
     expect(stockSummary({ ...base, isPreOrder: true })).toBe('available to pre-order')

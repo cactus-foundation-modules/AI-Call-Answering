@@ -32,6 +32,12 @@ export type Passage = {
   page?: SiteLink
   /** Links written into this passage, in reading order. Absent when none. */
   links?: SiteLink[]
+  /** An article's byline, as the blog prints it. Absent for pages and for
+   *  an article with no author. */
+  author?: string
+  /** The day an article was published, 'YYYY-MM-DD'. Lets the model tell
+   *  this year's holiday dates from last year's. Absent for pages. */
+  published?: string
 }
 
 const CACHE_MS = 5 * 60_000
@@ -239,10 +245,17 @@ async function postsAtRoot(): Promise<boolean> {
 async function postPassages(): Promise<Passage[]> {
   if (postsCache && Date.now() - postsCache.at < CACHE_MS) return postsCache.passages
   if (!(await tableExists('gz_posts'))) return []
-  const rows = await prisma.$queryRaw<Array<{ slug: string; title: string; excerpt: string | null; builder_data: unknown }>>`
-    SELECT "slug", "title", "excerpt", "builder_data" FROM "gz_posts"
-    WHERE "status" = 'PUBLISHED' AND "is_private" = false AND ("published_at" IS NULL OR "published_at" <= CURRENT_TIMESTAMP)
-    ORDER BY "published_at" DESC NULLS LAST LIMIT 500
+  // The byline is the one the blog prints (gazette's post cards): the
+  // author's display name, else their username, else the name an imported
+  // post carried. Learned on a live chat: asked who wrote an article, the
+  // assistant could not say.
+  const rows = await prisma.$queryRaw<Array<{ slug: string; title: string; excerpt: string | null; builder_data: unknown; author: string | null; published: string | null }>>`
+    SELECT p."slug", p."title", p."excerpt", p."builder_data",
+           COALESCE(NULLIF(u."displayName", ''), u."username", NULLIF(p."imported_author_name", '')) AS author,
+           to_char(p."published_at", 'YYYY-MM-DD') AS published
+    FROM "gz_posts" p LEFT JOIN "User" u ON u."id" = p."author_id"
+    WHERE p."status" = 'PUBLISHED' AND p."is_private" = false AND (p."published_at" IS NULL OR p."published_at" <= CURRENT_TIMESTAMP)
+    ORDER BY p."published_at" DESC NULLS LAST LIMIT 500
   `
   const site = getSiteUrl()
   const rootUrls = await postsAtRoot()
@@ -253,7 +266,8 @@ async function postPassages(): Promise<Passage[]> {
       ...extractChunks(row.builder_data),
     ]
     const page = siteLink({ label: row.title, href: rootUrls ? `/${row.slug}` : `/gazette/${row.slug}` }, site)
-    passages.push(...toPassages(row.title, chunks, site).map((passage) => (page ? { ...passage, page } : passage)))
+    const about = { ...(row.author ? { author: row.author } : {}), ...(row.published ? { published: row.published } : {}) }
+    passages.push(...toPassages(row.title, chunks, site).map((passage) => ({ ...passage, ...about, ...(page ? { page } : {}) })))
   }
   postsCache = { at: Date.now(), passages }
   return passages
@@ -268,16 +282,88 @@ export async function searchGuides(query: string): Promise<Passage[]> {
   return rankPassages(await postPassages(), query)
 }
 
+// -- social profiles -----------------------------------------------------------
+
+export type SocialProfile = { platform: string; link: SiteLink }
+
+const PLATFORM_NAMES: Record<string, string> = {
+  'twitter-x': 'X (Twitter)',
+  instagram: 'Instagram',
+  facebook: 'Facebook',
+  linkedin: 'LinkedIn',
+  youtube: 'YouTube',
+  github: 'GitHub',
+  tiktok: 'TikTok',
+}
+
+/** Every link in every Social Links block in a page's or layout's builder
+ *  data, in reading order. Pure. */
+export function socialLinksIn(data: unknown): Array<{ platform: string; url: string }> {
+  const out: Array<{ platform: string; url: string }> = []
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const child of node) walk(child)
+      return
+    }
+    if (!node || typeof node !== 'object') return
+    const record = node as Record<string, unknown>
+    if (record.type === 'SocialLinks' && record.props && typeof record.props === 'object') {
+      const items = (record.props as Record<string, unknown>).items
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue
+          const { platform, url } = item as Record<string, unknown>
+          if (typeof url === 'string' && url.trim()) out.push({ platform: typeof platform === 'string' ? platform : '', url: url.trim() })
+        }
+      }
+    }
+    for (const value of Object.values(record)) walk(value)
+  }
+  walk(data)
+  return out
+}
+
+let socialCache: { at: number; profiles: SocialProfile[] } | null = null
+
+/**
+ * The shop's own social media pages, as its site links to them: every Social
+ * Links block in a published layout (the footer, usually) or page. Learned on
+ * a live chat: asked for the shop's LinkedIn, the assistant searched the pages,
+ * found nothing (the links sit in the footer, which is not a page) and said it
+ * could not see one.
+ */
+export async function socialProfiles(): Promise<SocialProfile[]> {
+  if (socialCache && Date.now() - socialCache.at < CACHE_MS) return socialCache.profiles
+  const rows = await prisma.$queryRaw<Array<{ data: unknown }>>`
+    SELECT "publishedData" AS data FROM "Layout" WHERE "status"::text = 'published' AND "publishedData"::text LIKE '%"SocialLinks"%'
+    UNION ALL
+    SELECT "publishedData" AS data FROM "InfoPage" WHERE "status"::text = 'published' AND "publishedData"::text LIKE '%"SocialLinks"%'
+  `
+  const profiles: SocialProfile[] = []
+  for (const row of rows) {
+    for (const item of socialLinksIn(row.data)) {
+      const name = PLATFORM_NAMES[item.platform] ?? ''
+      const link = siteLink({ label: name, href: item.url }, '')
+      if (link && !profiles.some((known) => known.link.id === link.id)) profiles.push({ platform: name || new URL(link.url).hostname.replace(/^www\./, ''), link })
+    }
+  }
+  socialCache = { at: Date.now(), profiles }
+  return profiles
+}
+
 /** Every page and article the shop publishes, every link written into them,
  *  and every address written out in the owner's instructions, by id: the only
  *  web addresses the send tools will put in a text or an email. */
 export async function sendableLinks(instructions: string): Promise<Map<string, SiteLink>> {
-  const [{ passages }, posts] = await Promise.all([pagePassages(), postPassages()])
+  const [{ passages }, posts, social] = await Promise.all([pagePassages(), postPassages(), socialProfiles().catch(() => [] as SocialProfile[])])
   const index = new Map<string, SiteLink>()
   for (const passage of [...passages, ...posts]) {
     for (const link of [...(passage.page ? [passage.page] : []), ...(passage.links ?? [])]) {
       if (!index.has(link.id)) index.set(link.id, link)
     }
+  }
+  for (const profile of social) {
+    if (!index.has(profile.link.id)) index.set(profile.link.id, profile.link)
   }
   for (const link of plainTextLinks(instructions)) {
     if (!index.has(link.id)) index.set(link.id, link)

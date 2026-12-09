@@ -8,6 +8,14 @@ export type StockFacts = {
   lowStockThreshold: number | null
   outOfStockBehaviour: string | null
   isPreOrder: boolean
+  /** The day it is due back, already written out ("Tuesday the 15th of
+   *  December"), where the shop has one still ahead (lib/restock.ts). Only said
+   *  while it is out of stock. */
+  restockDue?: string | null
+}
+
+function dueBack(facts: StockFacts): string {
+  return facts.restockDue ? `; due back in stock on ${facts.restockDue}` : ''
 }
 
 /** One honest sentence about whether it can be bought now. */
@@ -17,8 +25,8 @@ export function stockSummary(facts: StockFacts): string {
   const count = facts.stockCount ?? 0
   if (count <= 0) {
     return facts.outOfStockBehaviour && facts.outOfStockBehaviour !== 'BLOCK'
-      ? 'out of stock right now but can still be ordered'
-      : 'out of stock right now'
+      ? `out of stock right now but can still be ordered${dueBack(facts)}`
+      : `out of stock right now${dueBack(facts)}`
   }
   if (facts.lowStockThreshold !== null && count <= facts.lowStockThreshold) return 'in stock, but only a few left'
   return 'in stock'

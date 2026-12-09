@@ -11,6 +11,7 @@ import {
   type QuantityQuote,
   type StockFacts,
 } from './product-format'
+import { refreshRestockClock, restockDue } from './restock'
 import { summariseStockByOption, type OptionAvailability } from './variation-stock'
 import { canBuy, pickForSearch, type SearchVariation } from './search-variations'
 import { headNoun, rankProducts, type IndexedProduct } from './search-rank'
@@ -105,6 +106,7 @@ type ProductRow = {
   stock_count: number | null
   low_stock_threshold: number | null
   out_of_stock_behaviour: string | null
+  restock_date: string | null
   is_pre_order: boolean
   category_name: string | null
 }
@@ -149,6 +151,7 @@ function toSummary(row: ProductRow, symbol: string, base: PageBase, spread: Vari
       stockCount: row.stock_count,
       lowStockThreshold: row.low_stock_threshold,
       outOfStockBehaviour: row.out_of_stock_behaviour,
+      restockDue: restockDue(row.restock_date),
       isPreOrder: row.is_pre_order,
     }),
     category: row.category_name,
@@ -353,7 +356,7 @@ async function productRows(ids: string[]): Promise<ProductRow[]> {
   if (ids.length === 0) return []
   const rows = await prisma.$queryRaw<ProductRow[]>(Prisma.sql`
     SELECT p."id", p."name", p."slug", p."price", p."sale_price", p."short_description", p."track_inventory",
-           p."stock_count", p."low_stock_threshold", p."out_of_stock_behaviour", p."is_pre_order",
+           p."stock_count", p."low_stock_threshold", p."out_of_stock_behaviour", to_char(p."restock_expected_date", 'YYYY-MM-DD') AS "restock_date", p."is_pre_order",
            c."name" AS category_name
     FROM "shp_products" p
     LEFT JOIN "shp_categories" c ON c."id" = p."master_category_id"
@@ -372,6 +375,7 @@ type SearchVariationRow = {
   stock_count: number | null
   low_stock_threshold: number | null
   out_of_stock_behaviour: string | null
+  restock_date: string | null
   is_pre_order: boolean
   option_names: string[] | null
   option_values: string[] | null
@@ -392,7 +396,7 @@ async function searchVariations(productIds: string[], reach: SearchReach): Promi
     : Prisma.sql`NULL::text[]`
   const rows = await prisma.$queryRaw<SearchVariationRow[]>(Prisma.sql`
     SELECT sv."product_id", child."id", child."price", child."sale_price", child."track_inventory", child."stock_count",
-           child."low_stock_threshold", child."out_of_stock_behaviour", child."is_pre_order",
+           child."low_stock_threshold", child."out_of_stock_behaviour", to_char(child."restock_expected_date", 'YYYY-MM-DD') AS "restock_date", child."is_pre_order",
            (SELECT array_agg(o."name" ORDER BY o."position", ov."position")
               FROM "svr_variant_values" vv
               JOIN "svr_option_values" ov ON ov."id" = vv."option_value_id"
@@ -431,6 +435,7 @@ async function searchVariations(productIds: string[], reach: SearchReach): Promi
         stockCount: row.stock_count,
         lowStockThreshold: row.low_stock_threshold,
         outOfStockBehaviour: row.out_of_stock_behaviour,
+        restockDue: restockDue(row.restock_date),
         isPreOrder: row.is_pre_order,
       },
       picks: readLabelledPicks(row.option_picks),
@@ -478,6 +483,7 @@ function rankListing(row: ProductRow, variations: LoadedVariation[] | undefined,
       stockCount: row.stock_count,
       lowStockThreshold: row.low_stock_threshold,
       outOfStockBehaviour: row.out_of_stock_behaviour,
+      restockDue: restockDue(row.restock_date),
       isPreOrder: row.is_pre_order,
     }
     if (ctx.inStockOnly && !canBuy(facts)) return null
@@ -556,6 +562,7 @@ const NOT_SEARCH_WORDS = new Set(['no', 'not', 'without', 'with', 'cheap', 'chea
 const SEARCH_WORDS = 10
 
 export async function searchProducts(query: string, options: SearchOptions): Promise<SearchOutcome> {
+  await refreshRestockClock()
   const tokens = searchTokens(query, SEARCH_WORDS + NOT_SEARCH_WORDS.size).filter((token) => !NOT_SEARCH_WORDS.has(token)).slice(0, SEARCH_WORDS)
   if (tokens.length === 0 && !options.category) return { products: [], note: 'Nothing to search for. Ask the caller what they are looking for.' }
   const config = await getShopConfigCached()
@@ -806,6 +813,7 @@ type VariationRow = {
   stock_count: number | null
   low_stock_threshold: number | null
   out_of_stock_behaviour: string | null
+  restock_date: string | null
   is_pre_order: boolean
   option_names: string[] | null
   option_values: string[] | null
@@ -890,7 +898,7 @@ async function findVariations(
   if (!(await tableExists('svr_variants'))) return null
   const rows = await prisma.$queryRaw<VariationRow[]>`
     SELECT child."id", child."name", child."sku", child."price", child."sale_price", child."track_inventory",
-           child."stock_count", child."low_stock_threshold", child."out_of_stock_behaviour", child."is_pre_order",
+           child."stock_count", child."low_stock_threshold", child."out_of_stock_behaviour", to_char(child."restock_expected_date", 'YYYY-MM-DD') AS "restock_date", child."is_pre_order",
            child."supplier", child."order_size_deduction",
            (SELECT array_agg(o."name" ORDER BY o."position", ov."position")
               FROM "svr_variant_values" vv
@@ -917,6 +925,7 @@ async function findVariations(
     stockCount: row.stock_count,
     lowStockThreshold: row.low_stock_threshold,
     outOfStockBehaviour: row.out_of_stock_behaviour,
+    restockDue: restockDue(row.restock_date),
     isPreOrder: row.is_pre_order,
   })
   const families = await loadFamilies().catch(() => new Map<string, string[]>())
@@ -1001,9 +1010,10 @@ export async function getProductDetail(
   carriedFor: (productId: string) => ReadonlyMap<string, string> = () => new Map(),
   neededByWords: string | null = null,
 ): Promise<ProductDetail | null> {
+  await refreshRestockClock()
   const rows = await prisma.$queryRaw<DetailRow[]>`
     SELECT p."id", p."name", p."slug", p."sku", p."price", p."sale_price", p."short_description", p."description", p."type",
-           p."track_inventory", p."stock_count", p."low_stock_threshold", p."out_of_stock_behaviour",
+           p."track_inventory", p."stock_count", p."low_stock_threshold", p."out_of_stock_behaviour", to_char(p."restock_expected_date", 'YYYY-MM-DD') AS "restock_date",
            p."is_pre_order", p."pre_order_dispatch_date", p."min_order_quantity", p."faqs",
            p."supplier", p."order_size_deduction",
            p."weight", p."weight_unit", p."dimension_l", p."dimension_w", p."dimension_h", p."dimension_unit",
@@ -1070,6 +1080,7 @@ export async function getProductDetail(
           stockCount: row.stock_count,
           lowStockThreshold: row.low_stock_threshold,
           outOfStockBehaviour: row.out_of_stock_behaviour,
+          restockDue: restockDue(row.restock_date),
           isPreOrder: row.is_pre_order,
         })
       : null,
@@ -1188,6 +1199,7 @@ type SkuRow = {
   stock_count: number | null
   low_stock_threshold: number | null
   out_of_stock_behaviour: string | null
+  restock_date: string | null
   is_pre_order: boolean
   parent_id: string | null
   parent_name: string | null
@@ -1214,6 +1226,7 @@ const MAX_SKU_HITS = 3
  *  for a mis-heard letter. The code itself is never returned: the caller has it,
  *  and the assistant must not recite codes to people who did not ask. */
 export async function findBySku(spoken: string): Promise<{ hits: SkuHit[]; note: string }> {
+  await refreshRestockClock()
   const wanted = normaliseSpokenSku(spoken)
   if (wanted.length < 3) {
     return { hits: [], note: 'That is too short to be a product code. Ask the caller to read it again, letter by letter and digit by digit.' }
@@ -1224,7 +1237,7 @@ export async function findBySku(spoken: string): Promise<{ hits: SkuHit[]; note:
 
   const plain = await prisma.$queryRaw<SkuRow[]>(Prisma.sql`
     SELECT p."id", p."name", p."sku", p."price", p."sale_price", p."track_inventory", p."stock_count",
-           p."low_stock_threshold", p."out_of_stock_behaviour", p."is_pre_order",
+           p."low_stock_threshold", p."out_of_stock_behaviour", to_char(p."restock_expected_date", 'YYYY-MM-DD') AS "restock_date", p."is_pre_order",
            NULL::text AS parent_id, NULL::text AS parent_name, NULL::text AS options
     FROM "shp_products" p
     WHERE ${VISIBLE} AND p."sku" IS NOT NULL
@@ -1234,7 +1247,7 @@ export async function findBySku(spoken: string): Promise<{ hits: SkuHit[]; note:
   const variations = (await tableExists('svr_variants'))
     ? await prisma.$queryRaw<SkuRow[]>(Prisma.sql`
         SELECT child."id", child."name", child."sku", child."price", child."sale_price", child."track_inventory",
-               child."stock_count", child."low_stock_threshold", child."out_of_stock_behaviour", child."is_pre_order",
+               child."stock_count", child."low_stock_threshold", child."out_of_stock_behaviour", to_char(child."restock_expected_date", 'YYYY-MM-DD') AS "restock_date", child."is_pre_order",
                sv."product_id" AS parent_id, parent."name" AS parent_name,
                (SELECT string_agg(ov."label", ' / ' ORDER BY o."position", ov."position")
                   FROM "svr_variant_values" vv
@@ -1266,6 +1279,7 @@ export async function findBySku(spoken: string): Promise<{ hits: SkuHit[]; note:
       stockCount: row.stock_count,
       lowStockThreshold: row.low_stock_threshold,
       outOfStockBehaviour: row.out_of_stock_behaviour,
+      restockDue: restockDue(row.restock_date),
       isPreOrder: row.is_pre_order,
     })
     const price = formatPrice(now, config.currencySymbol)

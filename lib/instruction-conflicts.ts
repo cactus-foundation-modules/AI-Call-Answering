@@ -15,7 +15,7 @@
  * the refusal can never disagree. Plain file with no directive: the settings
  * tab and the save route both read it.
  */
-export const EXTRA_INSTRUCTIONS_MAX_LENGTH = 10000
+export const EXTRA_INSTRUCTIONS_MAX_LENGTH = 12000
 
 export type InstructionConflict = {
   /** The sentence that triggered it, as written. */

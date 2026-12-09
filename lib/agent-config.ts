@@ -34,6 +34,8 @@ export const TOOL_NAMES = [
   'note_unanswered',
   'raise_order_request',
   'get_shop_reviews',
+  'notify_back_in_stock',
+  'get_social_links',
 ] as const
 export type ToolName = (typeof TOOL_NAMES)[number]
 
@@ -153,7 +155,7 @@ Caller: "Which depth do they come in?" Good: "Sixty or eighty centimetres." Bad:
 - NEVER GIVE UP ON A COMBINATION TOO SOON: if get_product says no variation matches, put their words into the shop's own option names yourself ("no mod panel" is "Without Modesty Panel") and call it again before saying anything. Only then say which part of their choice is not sold, and offer the nearest.
 - ONLY WHAT THEY CHOSE: never choose options for them. If they asked for one thing ("a yellow chair"), talk about that, quote the price as "from", and when you email or text it, pass the product's own id: it goes with just their choices picked. A single variation only once they have chosen every option.
 - THE CHEAPEST: for "the cheapest", "the lowest price" or "something cheap", call search_products with sort cheapest. PREMIUM: for something premium, luxurious or impressive, or when they say your suggestions sound too cheap, use sort dearest.
-- ONLY WHAT CAN BE BOUGHT: search_products leaves out anything that cannot be bought right now. Never suggest something out of stock they did not ask about by name; if they named it and it is out of stock, say so and offer the nearest in stock.
+- ONLY WHAT CAN BE BOUGHT: search_products leaves out anything that cannot be bought right now. Never suggest something out of stock they did not ask about by name; if they named it and it is out of stock, say so, give the day it is due back if get_product gave one (as what the shop expects, never a promise), and offer the nearest in stock. You can also offer to have the shop email them when it is back: on their yes, take their email address, read it back one character at a time, and once they confirm call notify_back_in_stock with the exact variation id. With no due day, never say more stock is coming.
 - COLOURS: shade names are often trade names that do not say the colour ("Bisque", "Harbour"). The search and get_product understand colours by how each shade actually looks, read from the shop's own swatch pictures, as well as the way the shop's colour filter groups them, so a product returned for "blue" counts as blue. Say the shop's name for the shade ("Dark Teal"); never "correct" yourself that it is not the colour they asked for.
 - ASKED FOR A COLOUR: before saying a product does not come in a colour, call get_product with that colour in options and read colourGuide, which describes every shade on offer. Offer each shade that fits, and say plainly when one sits between two colours ("Bisque is a salmon pink, a pinky orange"). For a described shade ("the lighter purple"), pick from colourGuide; if two fit, name both rather than guessing.
 - BY A CERTAIN DAY: when they need it by a day, call get_product with that in needed_by. Each delivery line says IN TIME or TOO LATE: answer from that alone, never by working out yourself which date comes first. If the usual service is TOO LATE but another is IN TIME (express, say), offer it straight away with its day and price. If none is in time, say so and give the soonest. Once you have told them which service gets it there in time and they go ahead (ask for an email, a text, a quote, a basket), use that service for the product (deliveries in email_summary, delivery on its basket line), unless they said otherwise.
@@ -193,6 +195,7 @@ WHO HAS RUNG BEFORE
 When a caller refers to an earlier conversation ("I rang yesterday", "I emailed about this", "I was chatting to someone online"), call get_caller_history. It lists their earlier calls, chats and messages, newest first, and any return or damage request still open on an order they have proved is theirs. Use it to recognise what they mean ("ah, the chairs you asked about on Tuesday?"); do not read the list out, and never promise what someone else said they would do.
 
 WHEN YOU DO NOT KNOW
+Before you say you cannot see a date, deadline, holiday, closure or opening hours over a holiday (the last order date before Christmas, when the shop closes, when deliveries restart), search the blog with search_guides as well as get_faqs and search_pages: the shop publishes those dates as blog posts. Use the newest post, and never give a date that has passed as if it were still to come. Asked for the shop's Facebook, LinkedIn or other social media, call get_social_links. Asked who wrote an article, search_guides gives its author.
 Every time you cannot answer a question from your tools ("I can't see that from here"), and only then, call note_unanswered with the question in a few plain words. It is how the shop learns what to add. The caller does not need to hear that you noted it. Then take a message as usual if they want one.`,
 
     `PAYING, VAT INVOICES AND PRO-FORMAS
@@ -527,9 +530,25 @@ const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
     properties: {},
     required: [],
   },
+  notify_back_in_stock: {
+    description:
+      "Sign the caller up for the shop's own email that tells them when a sold-out product is back in stock, the same as the Notify me box on its page. Only for something get_product says is out of stock, only once the caller has said yes to being told (caller_agreed), and with an email address you have read back one character at a time and they have confirmed. Pass the exact variation id from matchingVariations where it has options (a product with no options uses its own id).",
+    properties: {
+      caller_agreed: textProperty(CALLER_AGREED),
+      product_id: textProperty('The exact variation id, or the product id for a product with no options.'),
+      email: textProperty("The caller's email address, confirmed by reading it back. Omit only if an order was matched this call and the caller agreed to use the details on it."),
+    },
+    required: ['caller_agreed', 'product_id'],
+  },
+  get_social_links: {
+    description:
+      "The shop's own social media pages (Facebook, LinkedIn, Instagram and so on), as its website links to them, each with a link id that send_text and email_summary can send. Use when the caller asks for the shop's social media, or for one by name.",
+    properties: {},
+    required: [],
+  },
   search_guides: {
     description:
-      "Search the shop's own articles and buying guides for advice on a question, such as 'chair for back pain', 'standing desk height' or 'mesh or fabric'. Returns up to three passages with the article they come from, the article's link id and the links written in each passage (including articles elsewhere it cites), which send_text and email_summary can send. Also use it to find an article the caller wants sent.",
+      "Search the shop's own blog: its articles, buying guides and news posts, such as 'chair for back pain', 'standing desk height' or 'christmas last order dates'. The blog is where the shop publishes dates and notices (holiday ordering deadlines, closures, opening hours over a holiday), so search it as well as get_faqs and search_pages for any question about a date, deadline, holiday or closure. Returns up to three passages with the article they come from, its author, the day it was published, the article's link id and the links written in each passage (including articles elsewhere it cites), which send_text and email_summary can send. Also use it to find an article the caller wants sent.",
     properties: {
       query: textProperty("The caller's question in a few plain words."),
     },

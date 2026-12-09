@@ -26,9 +26,10 @@ import { isPlausibleEmail } from './text'
 import { callerHistory } from './caller-history'
 import { MAX_BASKET_LINES } from './phone-basket'
 import { deliveryToPostcode } from './postcode-delivery'
-import { productReviews, searchGuides, searchPages, shopReviews, type Passage } from './site-content'
+import { productReviews, searchGuides, searchPages, shopReviews, socialProfiles, type Passage } from './site-content'
 import { buildBasket, sendText } from './text-tools'
 import { saveBasketQuote } from './quote-tool'
+import { takeRestockAlert } from './restock-alert'
 import { recordUnanswered } from './unanswered'
 import { callerAgreement, notAgreedResult } from './send-consent'
 import { raiseOrderRequest } from './order-request-tool'
@@ -128,6 +129,10 @@ const QuoteInput = SendsToCaller.extend({
   name: z.string().trim().max(120).optional(),
   email: z.string().trim().max(320).optional(),
 })
+const RestockAlertInput = SendsToCaller.extend({
+  product_id: z.string().trim().min(1).max(100),
+  email: z.string().trim().max(320).optional(),
+})
 const TextInput = SendsToCaller.extend({
   what: z.enum(['basket', 'order_link', 'summary']),
   note: z.string().trim().max(1000).optional(),
@@ -185,6 +190,8 @@ function spokenPassage(passage: Passage): Record<string, unknown> {
     source: passage.source,
     heading: passage.heading,
     text: passage.text,
+    ...(passage.author ? { author: passage.author } : {}),
+    ...(passage.published ? { published: passage.published } : {}),
     ...(passage.page ? { pageLinkId: passage.page.id } : {}),
     ...(passage.links ? { links: passage.links.map((link) => ({ id: link.id, label: link.label })) } : {}),
   }
@@ -526,6 +533,16 @@ export async function runTool(name: ToolName, body: unknown): Promise<ToolOutcom
       if (!input.success) return { result: BAD_INPUT, callbackSaved: null }
       return { result: await deliveryToPostcode(input.data.postcode, blankToNull(input.data.product_id)), callbackSaved: null }
     }
+    case 'notify_back_in_stock': {
+      const input = RestockAlertInput.safeParse(body)
+      if (!input.success) return { result: BAD_INPUT, callbackSaved: null }
+      if (!callerAgreement(input.data.caller_agreed)) {
+        return { result: { ok: false, message: 'No alert has been set up. Do not say one was. Ask whether they would like an email when it is back in stock, and only once they say yes, call this again with their words in caller_agreed.' }, callbackSaved: null }
+      }
+      const call = await resolveCall(input.data)
+      if (!call) return { result: { ok: false, message: 'Back in stock alerts only work on a live phone call.' }, callbackSaved: null }
+      return { result: await takeRestockAlert(call, { productId: input.data.product_id, email: blankToNull(input.data.email) }), callbackSaved: null }
+    }
     case 'get_shop_reviews': {
       if (!NoInput.safeParse(body).success) return { result: BAD_INPUT, callbackSaved: null }
       const digest = await shopReviews()
@@ -553,13 +570,23 @@ export async function runTool(name: ToolName, body: unknown): Promise<ToolOutcom
         callbackSaved: null,
       }
     }
+    case 'get_social_links': {
+      if (!NoInput.safeParse(body).success) return { result: BAD_INPUT, callbackSaved: null }
+      const profiles = await socialProfiles()
+      return {
+        result: profiles.length > 0
+          ? { ok: true, pages: profiles.map((profile) => ({ platform: profile.platform, linkId: profile.link.id })), note: 'Say which ones the shop is on, and that they can find it by searching the shop\'s name there. Never read a web address out: offer to text or email the link (send_text with what "summary" or email_summary, passing its linkId in link_ids).' }
+          : { ok: false, message: 'The shop\'s website does not link to any social media pages. Say you cannot see one; never guess an address.' },
+        callbackSaved: null,
+      }
+    }
     case 'search_guides': {
       const input = QueryInput.safeParse(body)
       if (!input.success) return { result: BAD_INPUT, callbackSaved: null }
       const passages = await searchGuides(input.data.query)
       return {
         result: passages.length > 0
-          ? { ok: true, passages: passages.map(spokenPassage), note: `Give the gist in a sentence or two, as the shop's own advice ("our guide on mesh chairs says..."). Do not read it out at length. ${LINKS_NOTE}` }
+          ? { ok: true, passages: passages.map(spokenPassage), note: `Give the gist in a sentence or two, as the shop's own advice ("our guide on mesh chairs says..."). Do not read it out at length. Asked who wrote an article, give its author. For dates and deadlines, use the newest article (published) and never give a date that has already passed as if it were still to come. ${LINKS_NOTE}` }
           : { ok: false, message: 'The shop has no article on that. Answer from the products instead, or say you cannot see it.' },
         callbackSaved: null,
       }

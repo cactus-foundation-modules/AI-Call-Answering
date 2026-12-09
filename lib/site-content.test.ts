@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { extractChunks, rankPassages, toPassages } from './site-content'
+import { extractChunks, rankPassages, socialLinksIn, toPassages } from './site-content'
 
 const page = {
   root: { props: { title: 'Returns', slug: 'returns' } },
@@ -78,5 +78,31 @@ describe('links in site content', () => {
 
   it('finds the passage by the name of the site it links to', () => {
     expect(rankPassages(passages, 'workplace insight article')[0]?.links?.[0]?.label).toBe('Workplace Insight')
+  })
+})
+
+describe('socialLinksIn', () => {
+  it('reads every Social Links block, however deep it sits, and skips empty links', () => {
+    const footer = {
+      content: [
+        { type: 'Group', props: { items: [
+          { type: 'SocialLinks', props: { items: [
+            { url: 'https://www.linkedin.com/company/example/', platform: 'linkedin' },
+            { url: ' ', platform: 'facebook' },
+            { url: 'https://www.facebook.com/example', platform: 'facebook' },
+          ] } },
+        ] } },
+        { type: 'Text', props: { text: 'not a social block', items: [{ url: 'https://elsewhere.example' }] } },
+      ],
+    }
+    expect(socialLinksIn(footer)).toEqual([
+      { platform: 'linkedin', url: 'https://www.linkedin.com/company/example/' },
+      { platform: 'facebook', url: 'https://www.facebook.com/example' },
+    ])
+  })
+
+  it('finds nothing in data with no Social Links block', () => {
+    expect(socialLinksIn(null)).toEqual([])
+    expect(socialLinksIn({ content: [{ type: 'Hero', props: {} }] })).toEqual([])
   })
 })
