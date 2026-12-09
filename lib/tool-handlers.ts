@@ -34,6 +34,7 @@ import { recordUnanswered } from './unanswered'
 import { callerAgreement, notAgreedResult } from './send-consent'
 import { raiseOrderRequest } from './order-request-tool'
 import type { ToolName } from './agent-config'
+import { ASK_WHAT_ABOUT, saysWhatAbout } from './contact-topic'
 
 // ---------------------------------------------------------------------------
 // What each tool does when the assistant calls it.
@@ -352,6 +353,12 @@ async function runSaveCallback(input: z.infer<typeof CallbackInput>): Promise<To
   const call = await resolveCall(input)
   if (!call) {
     return { result: { ok: false, message: 'There is no live call to attach that to. Say somebody will be in touch only if you are sure; otherwise apologise.' }, callbackSaved: null }
+  }
+  // "I want a real person" says nothing the team can act on, and very often the
+  // assistant could help there and then: ask what it is about first, once per
+  // call (lib/contact-topic.ts). A caller who will not say gets the callback.
+  if (!saysWhatAbout(input.reason) && !call.toolLog.some((entry) => entry.tool === 'save_callback')) {
+    return { result: { ok: false, message: ASK_WHAT_ABOUT }, callbackSaved: null }
   }
   // Details the caller proved by verifying an order are the order's own. A name
   // or email given aloud wins when there is one (they may want a different

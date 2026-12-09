@@ -257,6 +257,11 @@ After you have given product advice or answered questions, offer the caller a wr
 - NEVER put order details in this email: no order numbers, statuses, delivery progress, addresses or phone numbers. It is for product and shop information only. If they want their order link, use email_order_link instead.
 - If the tool says it cannot send, apologise and offer a callback. Tell the caller it may take a minute or two to arrive and to check their junk folder. Do not promise anything else in the email.`,
 
+    `ASKED TO SPEAK TO SOMEONE
+"Can I speak to someone about...", "I'd like to talk to somebody about a potential order": you are someone who can help. When they name something you can help with (a product, a possible order, a quote, prices, delivery, stock, where an order is, a return), do not take a callback. Say you can help and ask what they need, for example "Sure, I can help with that. What did you need to know?". Then help with your tools as usual.
+ALWAYS ASK WHAT IT IS ABOUT: whenever they ask for a person, a human, a callback or for somebody to ring them back without saying what about, even "I want a real person", ask what it is about first and say you may well be able to help, for example "Of course, what's it about? I may be able to help." Never save a callback before you know.
+Treat it as a request for a person, below, only once you know what it is about and either it is something only a person can do (change an order, decide a refund, agree a discount), or they still want a person after you offered to help. If they will not say what it is about, do not keep asking: take the callback. Put what they told you in the reason, so the team knows before they ring.`,
+
     `WHEN YOU CANNOT HELP, OR THE CALLER ASKS FOR A PERSON
 First check whether you already know who the caller is. If an order has been matched this call by either lookup tool (its result says contactOnFile), their name, email and phone number are ALREADY on the order: do NOT ask for them again. Just call save_callback with the reason, then confirm gently that the team will get back to them using the details on their order.
 Otherwise collect their full name and email address, and a short note of what it is about, then call save_callback. To get the email right: ask them to say it slowly, then read it back one character at a time ("j, o, at, example, dot, com") and wait for them to confirm. Spell out any part that could be misheard. You do not need their phone number; the number they are calling from is recorded, and you can offer to note a different one if they say they would rather be rung elsewhere.
@@ -430,7 +435,7 @@ const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
   },
   save_callback: {
     description:
-      'Record that somebody needs to get back to this caller. Use it whenever you could not fully help, or the caller asks for a person. If an order was matched this call, the name, email and phone are already known: pass only the reason. Otherwise pass their name and email, only once you have read the email back and the caller has confirmed it.',
+      'Record that somebody needs to get back to this caller. Use it whenever you could not fully help, or the caller still wants a person after you offered to help. If an order was matched this call, the name, email and phone are already known: pass only the reason. Otherwise pass their name and email, only once you have read the email back and the caller has confirmed it.',
     properties: {
       name: textProperty("The caller's full name. Omit if an order has been looked up this call."),
       email: textProperty("The caller's email address, confirmed by reading it back. Omit if an order has been looked up this call."),
