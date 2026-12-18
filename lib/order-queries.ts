@@ -8,7 +8,7 @@ import { getPaymentProvider, resolveProviderLabel } from '@/modules/shop/lib/pay
 import { manualPaymentInstructions, paymentOutstanding } from '@/modules/shop/lib/payment-instructions'
 import { settlementMethod } from '@/modules/shop/lib/order-pay-online'
 import type { ShpDeliveryDelay, ShpPaymentStatus } from '@/modules/shop/lib/types'
-import { deliveryBookingForShipment } from '@/modules/shop/lib/delivery-slot'
+import { clampToDeliveryHours, deliveryBookingForShipment, deliveryHoursFromConfig } from '@/modules/shop/lib/delivery-slot'
 import { parcelCourierTimesEmailable } from '@/modules/shop/lib/tracking/provisional-window'
 import { orderPaperwork, speakableInstructions } from './payment-words'
 import {
@@ -320,7 +320,7 @@ const PROVISIONAL_WINDOW_NOTE =
 function expected(
   row: ShipmentRow,
   timezone: string,
-  config: Pick<ShpConfig, 'deliveryCouriers'>,
+  config: Pick<ShpConfig, 'deliveryCouriers' | 'deliveryHoursStart' | 'deliveryHoursEnd'>,
 ): { expectedDelivery: string | null; timeWindowNote: string | null } {
   const booking = deliveryBookingForShipment({
     deliveryDate: row.delivery_date,
@@ -336,10 +336,13 @@ function expected(
   if (!booking.slotStart || !booking.slotEnd) return { expectedDelivery: booking.date, timeWindowNote: null }
   // A slot typed on the parcel, or read from the courier's own email, is firm;
   // only a window that came off the tracking page can be a holding one.
+  // Judged on the courier's own times; the window SAID is then trimmed to the
+  // shop's delivery hours, exactly as the emails and the order page trim it.
   const typed = row.delivery_slot_start === booking.slotStart && row.delivery_slot_end === booking.slotEnd
   const firm = typed || parcelCourierTimesEmailable(config, { courierId: row.courier_id, carrier: row.carrier })
+  const said = clampToDeliveryHours(booking.slotStart, booking.slotEnd, deliveryHoursFromConfig(config))
   return {
-    expectedDelivery: `${booking.date}, between ${booking.slotStart} and ${booking.slotEnd}`,
+    expectedDelivery: `${booking.date}, between ${said.slotStart} and ${said.slotEnd}`,
     timeWindowNote: firm ? null : PROVISIONAL_WINDOW_NOTE,
   }
 }
