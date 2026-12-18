@@ -30,7 +30,8 @@ function momentParts(date: Date, timezone: string): Record<string, string> {
     month: 'long',
     hour: 'numeric',
     minute: '2-digit',
-    hour12: true,
+    // hourCycle, not hour12: older ICU resolves en-GB hour12 to h11 ("0:30 am").
+    hourCycle: 'h12',
   }).formatToParts(date)) out[part.type] = part.value
   return out
 }
